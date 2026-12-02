@@ -7,10 +7,14 @@ import json
 import os
 from pathlib import Path
 import pty
+import select
+import signal
 import struct
+import subprocess
 import sys
 import tempfile
 import termios
+import time
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -28,6 +32,56 @@ TOKEN = b"r" * 16
 TICKET = b"t" * 16
 WELCOME = b"\x81" + TOKEN + b"\0" * 3 + struct.pack("<IQ", 60000, 42)
 INITIAL = Snapshot() + b"start\x1b_rex"
+# The real SIGTERM callback also releases an input failure, so both finish in one loop iteration.
+SHUTDOWN_RACE = r"""
+import asyncio
+import signal
+
+import rex_relay
+
+release = asyncio.Event()
+
+
+async def NeverConnect(*args, **kwargs):
+    await asyncio.Event().wait()
+
+
+async def FailingInput(*args, **kwargs):
+    print("armed", flush=True)
+    await release.wait()
+    raise OSError(5, "probe input failure")
+
+
+addSignalHandler = asyncio.unix_events._UnixSelectorEventLoop.add_signal_handler
+
+
+def AddSignalHandler(loop, signum, callback, *args):
+    if signum == signal.SIGTERM:
+        stop = callback
+
+        def callback():
+            stop()
+            release.set()
+    return addSignalHandler(loop, signum, callback, *args)
+
+
+asyncio.unix_events._UnixSelectorEventLoop.add_signal_handler = AddSignalHandler
+rex_relay.Connect = NeverConnect
+rex_relay.SendInput = FailingInput
+raise SystemExit(rex_relay.Main(["attach", "work", "--socket", "/nonexistent/s"]))
+"""
+
+
+def ReadUntil(master, until, timeout=5):
+    output = b""
+    deadline = time.monotonic() + timeout
+    while until not in output and time.monotonic() < deadline:
+        if select.select([master], [], [], 0.05)[0]:
+            try:
+                output += os.read(master, 4096)
+            except OSError:
+                break
+    return output
 
 
 class RelayTest(unittest.IsolatedAsyncioTestCase):
@@ -158,6 +212,89 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
                 os.close(readFd)
                 if writeFd is not None:
                     os.close(writeFd)
+
+    async def test_input_read_error_ends_input_like_eof(self):
+        failure = OSError(5, "Input/output error")
+        cases = (
+            ("drained after text", [b"a", b"b", failure], [], ["ab"]),
+            ("drained after an escape", [b"a\x1b", failure], [], ["a\x1b"]),
+            ("drained after partial utf-8", [b"a\xc3", failure], [], ["a\ufffd"]),
+            ("first after a held escape", [b"a\x1b"], [failure], ["a", "\x1b"]),
+            ("first after partial utf-8", [b"a\xc3"], [failure], ["a", "\ufffd"]),
+        )
+        for case, queued, afterFirstWrite, expected in cases:
+            with self.subTest(case=case):
+                writes = []
+                pending = asyncio.Queue()
+                for item in queued:
+                    pending.put_nowait(item)
+
+                async def Call(method, body):
+                    writes.append(body["args"]["data"])
+                    if len(writes) == 1:
+                        for item in afterFirstWrite:
+                            pending.put_nowait(item)
+
+                @contextmanager
+                def Queued(fd):
+                    yield pending
+
+                live = asyncio.Event()
+                live.set()
+                with patch("rex_relay.WatchInput", Queued), self.assertRaises(OSError):
+                    await SendInput(SimpleNamespace(Call=Call), {}, 0, live, SimpleNamespace(writeStarted=None), None)
+                self.assertEqual(writes, expected)
+
+    def test_shutdown_signal_takes_precedence_over_the_error_hold(self):
+        master, slave = pty.openpty()
+        child = subprocess.Popen([sys.executable, "-c", SHUTDOWN_RACE], stdin=slave, stdout=slave, stderr=slave,
+                                 start_new_session=True, env={**os.environ, "PYTHONPATH": str(CLI.parent)})
+        os.close(slave)
+        try:
+            self.assertIn(b"armed", ReadUntil(master, b"armed"))
+            child.send_signal(signal.SIGTERM)
+            output = ReadUntil(master, b"probe input failure")
+            self.assertIn(b"probe input failure", output)
+            self.assertEqual(child.wait(5), 1)
+            self.assertNotIn(b"Press any key", output + ReadUntil(master, b"Press any key", 0.3))
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+            os.close(master)
+
+    def test_startup_error_holds_the_window_until_a_key_or_close(self):
+        for case in ("key", "closed", "hangup", "not-leader"):
+            with self.subTest(case=case):
+                master, slave = pty.openpty()
+                child = subprocess.Popen(
+                    [sys.executable, str(CLI.parent / "rex_relay.py"), "attach", "work", "--socket", "/nonexistent/s"],
+                    stdin=slave, stdout=slave, stderr=slave, start_new_session=case != "not-leader")
+                os.close(slave)
+                try:
+                    output = ReadUntil(master, b"Press any key")
+                    self.assertIn(b"could not attach to Rex", output)
+                    if case == "not-leader":
+                        self.assertNotIn(b"Press any key", output)
+                        self.assertEqual(child.wait(5), 1)
+                        continue
+                    self.assertIn(b"Press any key", output)
+                    with self.assertRaises(subprocess.TimeoutExpired):
+                        child.wait(0.5)
+                    if case == "key":
+                        os.write(master, b"x")
+                    elif case == "closed":
+                        os.close(master)
+                        master = None
+                    else:
+                        child.send_signal(signal.SIGHUP)
+                    self.assertEqual(child.wait(5), -signal.SIGHUP if case == "hangup" else 1)
+                finally:
+                    if child.poll() is None:
+                        child.kill()
+                        child.wait()
+                    if master is not None:
+                        os.close(master)
 
     async def Start(self, socketPath, stdout=asyncio.subprocess.PIPE):
         child = await asyncio.create_subprocess_exec(

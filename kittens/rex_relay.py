@@ -21,24 +21,42 @@ from rex_protocol import (
 )
 
 PYTHON_FLOOR = "rex attach: Python 3.11 or newer is required"
+
+
+def Fail(message, hold=True):
+    # kitty closes the window when its session leader exits, so hold the message there until a key press.
+    try:
+        print(message, file=sys.stderr)
+        if hold and os.isatty(0) and os.getsid(0) == os.getpid():
+            print("Press any key to close.", file=sys.stderr)
+            saved = termios.tcgetattr(0)
+            try:
+                tty.setcbreak(0)
+                os.read(0, 1)
+            finally:
+                termios.tcsetattr(0, termios.TCSANOW, saved)
+    except (OSError, termios.error, KeyboardInterrupt):
+        pass
+    return 1
+
+
 if __name__ == "__main__" and sys.version_info < (3, 11):
-    raise SystemExit(PYTHON_FLOOR)
+    raise SystemExit(Fail(PYTHON_FLOOR))
 
 try:
     from websockets.asyncio.client import unix_connect
     from websockets.exceptions import ConnectionClosed, WebSocketException
     from websockets.protocol import State
-except ModuleNotFoundError as error:
-    if __name__ != "__main__" or error.name != "websockets":
+except ImportError as error:
+    if __name__ != "__main__" or (error.name or "").partition(".")[0] != "websockets":
         raise
-    raise SystemExit("rex attach: install requirements.txt in the relay Python environment") from None
+    raise SystemExit(Fail(f"rex attach: {error}; install requirements.txt in the relay Python environment")) from None
 
 WRITE = "com.superlogical.terminal.write"
 RESIZE = "com.superlogical.terminal.resize"
 FORMAT = "com.superlogical.terminal.format"
 BLOB_READ = "com.superlogical.terminal.blob_read"
 FORMAT_PAGE_BYTES = 262144
-COALESCE = 0.012
 PARTIAL_INPUT_TIMEOUT = 0.050
 REQUEST_TIMEOUT = 5
 MAX_INPUT = 4096
@@ -255,27 +273,33 @@ async def SendInput(control, target, fd, live, display, disabled):
         await live.wait()
         try:
             eof = False
-            while not eof:
+            failure = None
+            while not eof and failure is None:
                 try:
                     deadline = loop.time() + PARTIAL_INPUT_TIMEOUT if replies.pending else None
                     first = await InputBatch(pending, deadline)
                 except TimeoutError:
                     text = decoder.decode(replies.Flush())
+                except OSError as error:
+                    failure = error
+                    text = decoder.decode(replies.Flush(), final=True)
                 else:
                     batch = bytearray(first)
                     eof = not first
-                    deadline = loop.time() + COALESCE
-                    while not eof and len(batch) < WRITE_DATA_LIMIT and loop.time() < deadline:
-                        try:
-                            chunk = await InputBatch(pending, deadline)
-                        except TimeoutError:
+                    # Input that queued up during the previous write goes out as one batch. A read error ends
+                    # input like EOF does, so the bytes read before it are still sent.
+                    while not eof and len(batch) < WRITE_DATA_LIMIT and not pending.empty():
+                        chunk = pending.get_nowait()
+                        if isinstance(chunk, OSError):
+                            failure = chunk
                             break
                         batch.extend(chunk)
                         eof = not chunk
+                    end = eof or failure is not None
                     filtered = replies.Feed(bytes(batch)) if disabled != "replies" else bytes(batch)
-                    if eof:
+                    if end:
                         filtered += replies.Flush()
-                    text = decoder.decode(filtered, final=eof)
+                    text = decoder.decode(filtered, final=end)
                 if not text:
                     continue
                 await live.wait()
@@ -290,6 +314,8 @@ async def SendInput(control, target, fd, live, display, disabled):
                         await write
             while inFlight:
                 await inFlight.popleft()
+            if failure is not None:
+                raise failure
         finally:
             for task in inFlight:
                 task.cancel()
@@ -326,8 +352,8 @@ class Display:
         self.samples = deque(maxlen=10000) if stats else None
         self.paintStarted = False
         self.themed = False
-        self.ownerReported = False
         self.foreignOwner = False
+        self.closing = False
 
     def Write(self, data):
         try:
@@ -353,10 +379,6 @@ class Display:
             foreign = isinstance(owner, str) and bool(owner) and owner != clientId
             released = self.foreignOwner and (owner is None or owner == clientId)
             self.foreignOwner = foreign
-            if foreign and not self.ownerReported:
-                print(f"rex attach: block owner {owner!r}, Rex size {event.get('cols')!r}x{event.get('rows')!r}",
-                      file=sys.stderr)
-                self.ownerReported = True
             return released
         elif kind == "theme" and self.isTty:
             commands = []
@@ -532,8 +554,12 @@ async def RunRelay(socketPath, session, block, inputFd, display, revision, disab
         if disconnect := abort.get(plane):
             disconnect()
 
+    def Close():
+        display.closing = True
+        stop.set()
+
     signals = {
-        signal.SIGWINCH: changed.set, signal.SIGTERM: stop.set, signal.SIGHUP: stop.set,
+        signal.SIGWINCH: changed.set, signal.SIGTERM: Close, signal.SIGHUP: Close,
         signal.SIGUSR1: lambda: Drop("data"), signal.SIGUSR2: lambda: Drop("control"),
     }
     target = {}
@@ -654,6 +680,7 @@ def Main(args=None):
     attach.add_argument("block", nargs="?")
     attach.add_argument("--socket", default=str(defaultSocket), help="Rex primary Unix socket path")
     options = parser.parse_args(args)
+    display = None
     try:
         if os.environ.get("REX_SERVER", "").startswith(("http:", "https:", "ws:", "wss:")):
             raise ProtocolError("Rex relay requires a Unix socket")
@@ -675,8 +702,8 @@ def Main(args=None):
             print(f"rex attach: terminal program exited ({error.code})", file=sys.stderr)
         return error.code if 0 <= error.code <= 255 else 1
     except (OSError, ProtocolError, WebSocketException, KeyError, TypeError, IndexError, ValueError) as error:
-        print(f"rex attach: {error}", file=sys.stderr)
-        return 1
+        # After SIGTERM or SIGHUP the window is closing, so an error raised during shutdown is not held.
+        return Fail(f"rex attach: {error}", hold=display is None or not display.closing)
     except KeyboardInterrupt:
         return 130
     return 0

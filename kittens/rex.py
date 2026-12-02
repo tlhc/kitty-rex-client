@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 
 USAGE = """\
@@ -40,29 +41,53 @@ def KittenFile(hint):
     return path.resolve()
 
 
-def RelayPython(directory, python=None):
+def StartRelayCheck(directory, python=None):
     python = python or os.environ.get("REX_KITTEN_PYTHON")
     if not python:
         dataHome = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
         venvs = (directory.parent / ".venv/bin/python", dataHome / "kitty-rex-client/venv/bin/python")
         python = next((str(path) for path in venvs if path.is_file()), None) or shutil.which("python3")
-    if not python:
+    found = python and shutil.which(os.path.expanduser(python))
+    if not found:
         raise SystemExit("rex attach: set REX_KITTEN_PYTHON to Python 3.11+ with requirements.txt installed")
-    python = os.path.expanduser(python)
+    if not (directory / "rex_relay.py").is_file():
+        raise SystemExit(f"rex attach: {directory / 'rex_relay.py'} is missing")
+    # abspath keeps the venv's python symlink, which is what selects the venv's packages.
+    python = os.path.abspath(found)
     check = "from asyncio import timeout_at; from websockets.asyncio.client import unix_connect"
     try:
-        ready = subprocess.run([python, "-I", "-c", check], capture_output=True, timeout=10).returncode == 0
-    except (OSError, subprocess.TimeoutExpired) as error:
+        return python, subprocess.Popen([python, "-I", "-c", check], stdin=subprocess.DEVNULL,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL), time.monotonic() + 10
+    except OSError as error:
         raise SystemExit(f"rex attach: could not check {python}: {error}") from None
+
+
+def RelayReady(python, check, deadline):
+    try:
+        ready = check.wait(timeout=max(0, deadline - time.monotonic())) == 0
+    except subprocess.TimeoutExpired:
+        ready = False
+    finally:
+        StopCheck(check)
     if not ready:
         raise SystemExit(f"rex attach: {python} needs Python 3.11+ and websockets from requirements.txt")
     return python
 
 
+def StopCheck(check):
+    if check.poll() is None:
+        check.kill()
+    check.wait()
+
+
+def RelayCommand(directory, python, args):
+    return [python, "-Es", str(directory / "rex_relay.py"), *args]
+
+
 def ExecRelay(directory, args, python=None):
-    python = RelayPython(directory, python)
+    python = RelayReady(*StartRelayCheck(directory, python))
     try:
-        os.execv(python, [python, str(directory / "rex_relay.py"), *args])
+        os.execv(python, RelayCommand(directory, python, args))
     except OSError as error:
         raise SystemExit(f"rex attach: could not start {python}: {error}") from None
 
@@ -87,22 +112,23 @@ def ToggleOverlay(kitten):
     return bool(windowId) and Remote("kitten", "--match", f"id:{windowId}", str(kitten)).returncode == 0
 
 
-def AttachWindow(kitten, row):
+def AttachWindow(kitten, row, relay=None):
     sessionId, blockId = row["session_id"], row["block"]["block_id"]
     match = (f"var:rex_l2=^1$ and var:rex_session=^{re.escape(sessionId)}$"
              f" and var:rex_block=^{re.escape(blockId)}$")
-    if Remote("focus-window", "--match", match).returncode == 0:
+    if relay and relay[1].poll() is None and Remote("focus-window", "--match", match).returncode == 0:
         return None
     try:
-        python = RelayPython(kitten.parent)
+        python = RelayReady(*(relay or StartRelayCheck(kitten.parent)))
     except SystemExit as error:
-        return str(error)
+        # A window that already shows this block needs no interpreter.
+        return None if Remote("focus-window", "--match", match).returncode == 0 else str(error)
     done = Remote(
         "launch", "--type=window", "--match", f"window_id:{os.environ['KITTY_WINDOW_ID']}",
         "--focus-existing", match,
-        "--title", f"rex {row.get('label') or row.get('id')} {row['block']['id']}", "--env", f"REX_KITTEN_PYTHON={python}",
+        "--title", f"rex {row.get('label') or row.get('id')} {row['block']['id']}",
         "--var", "rex_l2=1", "--var", f"rex_session={sessionId}", "--var", f"rex_block={blockId}",
-        KittyTool("kitty"), "+kitten", str(kitten), "attach", sessionId, blockId,
+        *RelayCommand(kitten.parent, python, ["attach", sessionId, blockId]),
     )
     return None if done.returncode == 0 else (done.stderr.strip() or "kitten @ launch failed")
 
@@ -127,18 +153,29 @@ def main(args, python=None):
         return
     if not command and ToggleOverlay(kitten):
         return
+    relay = None
+    if os.environ.get("KITTY_WINDOW_ID"):
+        # The interpreter check runs while the picker is open; AttachWindow reports a failure.
+        try:
+            relay = StartRelayCheck(kitten.parent)
+        except SystemExit:
+            pass
     try:
-        row = rex_list.Pick()
-    except rex_list.RexError as error:
-        rex_list.Pause(f"rex: {error}")
-        raise SystemExit(1) from None
-    if row is None:
-        return
-    if not os.environ.get("KITTY_WINDOW_ID"):
-        ExecRelay(kitten.parent, ["attach", row["session_id"], row["block"]["block_id"]], python)
-    if error := AttachWindow(kitten, row):
-        rex_list.Pause(f"rex: could not open the attach window: {error}")
-        raise SystemExit(1)
+        try:
+            row = rex_list.Pick()
+        except rex_list.RexError as error:
+            rex_list.Pause(f"rex: {error}")
+            raise SystemExit(1) from None
+        if row is None:
+            return
+        if not os.environ.get("KITTY_WINDOW_ID"):
+            ExecRelay(kitten.parent, ["attach", row["session_id"], row["block"]["block_id"]], python)
+        if error := AttachWindow(kitten, row, relay):
+            rex_list.Pause(f"rex: could not open the attach window: {error}")
+            raise SystemExit(1)
+    finally:
+        if relay:
+            StopCheck(relay[1])
 
 
 def handle_result(args, answer, target_window_id, boss):

@@ -9,6 +9,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shutil
 import subprocess
@@ -34,6 +35,48 @@ BOTTOM_CORNERS = "\u2570\u256f"
 ROW_KEYS = "123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 FOCUSED_MARK = "\u25cf"
 RPC_TIMEOUT = 10
+# The snapshot script gets this much of RPC_TIMEOUT; the parallel CLI loader gets the rest if it fails.
+SCRIPT_BUDGET = 4
+SCRIPT_CALL_TIMEOUT = "1s"
+# One `rex do` process and connection replaces a CLI spawn per request. Every reply is tagged
+# {ok = result} or {err = message}, so one failed request only marks its own row.
+SNAPSHOT_SCRIPT = """
+local terminal = "com.superlogical.terminal"
+local function Call(method, payload)
+  local result, err = rex.call(method, payload)
+  if result == nil then return {err = tostring(err)} end
+  return {ok = result}
+end
+local listed = Call("session.list", {})
+if listed.err then error(listed.err, 0) end
+local out, owned = {sessions = {}}, false
+for _, session in ipairs(listed.ok.sessions or {}) do
+  local id = session.session_id
+  local attached = Call("session.attach", {session_id = id})
+  local view = attached.err and attached or {ok = attached.ok.view or {}}
+  local entry = {session = session, view = view, inventory = Call("session.list_blocks", {session_id = id}),
+                 blocks = {}}
+  local function Add(block)
+    local blockId = block.block_id
+    if block.creator_name == terminal and blockId and not entry.blocks[blockId] then
+      local target = {session_id = id, block_id = blockId, args = {}}
+      local size = Call(terminal .. ".size", target)
+      owned = owned or (size.ok ~= nil and size.ok.owner ~= nil)
+      entry.blocks[blockId] = {size = size, status = Call(terminal .. ".program_status", target),
+                               process = Call(terminal .. ".process", target)}
+    end
+  end
+  for _, window in ipairs((view.ok or {}).windows or {}) do
+    for _, layer in ipairs(window.layers or {}) do
+      for _, block in ipairs(layer.blocks or {}) do Add(block) end
+    end
+  end
+  for _, block in ipairs((entry.inventory.ok or {}).blocks or {}) do Add(block) end
+  out.sessions[#out.sessions + 1] = entry
+end
+if owned then out.clients = Call("client.list", {}) end
+return out
+"""
 STATE_MARKS = {
     "working": ("\u25b8", "\x1b[32m"),
     "blocked": ("!", "\x1b[31m"),
@@ -46,6 +89,21 @@ KEYS = {
     b"\x1b[B": "down", b"\x1bOB": "down", b"j": "down", b"\x0e": "down",
     b"\r": "enter", b"\n": "enter", b"\x1b": "quit", b"q": "quit", b"\x03": "quit",
 }
+# kitty keyboard protocol flag 1 (disambiguate): Escape arrives as CSI 27 u, so a lone ESC byte is always the start of
+# a sequence and the picker never has to guess. Terminals without the protocol ignore it and keep legacy bytes.
+KEYBOARD_PUSH = "\x1b[>1u"
+KEYBOARD_POP = "\x1b[<u"
+# Under flag 1 kitty reports Caps Lock (64) and Num Lock (128) in the modifier field, sends keypad keys as their own
+# code points, and separates Ctrl+[ / Ctrl+J / Ctrl+M from Escape and Enter. Codes and modifiers are kitty's.
+CSI_KEY = re.compile(rb"\x1b\[(\d*)(?:;(\d+))?([ABu])")
+LOCK_MODIFIERS = 64 | 128
+CTRL = 4
+CSI_U_ACTIONS = {
+    (27, 0): "quit", (99, CTRL): "quit", (91, CTRL): "quit",
+    (110, CTRL): "down", (112, CTRL): "up", (106, CTRL): "enter", (109, CTRL): "enter",
+    (57414, 0): "enter", (57419, 0): "up", (57420, 0): "down",
+}
+KEYPAD_ZERO, KEYPAD_NINE = 57399, 57408
 
 
 class RexError(Exception):
@@ -59,13 +117,14 @@ def RexBinary():
     return candidate
 
 
-def RunJson(rex, *args, deadline=None):
+def RunJson(rex, *args, deadline=None, script=None, env=None):
     timeout = RPC_TIMEOUT if deadline is None else deadline - time.monotonic()
     if timeout <= 0:
         raise RexError("Rex snapshot deadline exceeded")
     try:
-        done = subprocess.run([rex, "--autostart=false", *args], capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.TimeoutExpired) as error:
+        done = subprocess.run([rex, "--autostart=false", *args], input=script, env=env, capture_output=True,
+                              text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as error:
         raise RexError(f"rex {' '.join(args[:3])}: {error}") from None
     if done.returncode:
         detail = done.stderr.strip().splitlines()
@@ -138,9 +197,12 @@ def TerminalSize(rex, sessionId, blockId, deadline=None):
     return TerminalCall(rex, "size", sessionId, blockId, deadline)
 
 
+def ClientMap(payload):
+    return {client.get("client_id"): client for client in payload.get("clients") or []}
+
+
 def Clients(rex, deadline=None):
-    return {client.get("client_id"): client
-            for client in RunJson(rex, "api", "call", "client.list", deadline=deadline).get("clients") or []}
+    return ClientMap(RunJson(rex, "api", "call", "client.list", deadline=deadline))
 
 
 def AgentName(value):
@@ -163,8 +225,64 @@ def ReportedAgent(payload):
     return {"app": app, "state": AgentName(record.get("state")) or None, "source": "program_status"}, False
 
 
+def ForegroundAgent(payload):
+    foreground = payload.get("foreground") if isinstance(payload, dict) else None
+    if isinstance(foreground, dict) and (app := AgentName(foreground.get("name"))):
+        return {"app": app, "state": None, "source": "foreground"}
+    return None
+
+
 def Snapshot(rex):
     deadline = time.monotonic() + RPC_TIMEOUT
+    try:
+        return ScriptSnapshot(rex, min(deadline, time.monotonic() + SCRIPT_BUDGET))
+    except RexError:
+        return SpawnSnapshot(rex, deadline)
+
+
+def Reply(value):
+    if "ok" in value:
+        return value["ok"], None
+    return None, RexError(value["err"])
+
+
+def ScriptSnapshot(rex, deadline):
+    # rex do resolves a default target from these, and fails when it names a session or block this server lacks.
+    env = {key: value for key, value in os.environ.items() if key not in ("REX_SESSION", "REX_BLOCK")}
+    data = RunJson(rex, "do", "-", "--json", "--timeout", SCRIPT_CALL_TIMEOUT, deadline=deadline,
+                   script=SNAPSHOT_SCRIPT, env=env)
+    sessions, inspected, measured, agents = [], [], {}, {}
+    try:
+        # Lua prints an empty array as {}; anything else that is not a list is a broken result.
+        entries = [] if data["sessions"] == {} else data["sessions"]
+        if not isinstance(entries, list):
+            raise TypeError(f"sessions is {type(entries).__name__}")
+        for entry in entries:
+            session = entry["session"]
+            if not isinstance(session["session_id"], str):
+                raise TypeError("session_id is not a string")
+            view, viewError = Reply(entry["view"])
+            inventory, inventoryError = Reply(entry["inventory"])
+            blocks = ListBlocks(view or {}, (inventory or {}).get("blocks") or [])
+            for block in blocks:
+                calls = entry["blocks"][block["block_id"]]
+                target = session["session_id"], block["block_id"]
+                measured[target] = Reply(calls["size"])
+                status = Reply(calls["status"])[0]
+                if isinstance(status, dict) and status.get("records") == {}:
+                    # Lua prints an empty array as {}.
+                    status = {**status, "records": []}
+                agent, needsProcess = ReportedAgent(status)
+                agents[target] = ForegroundAgent(Reply(calls["process"])[0]) if needsProcess else agent
+            sessions.append(session)
+            inspected.append((PickBlock(view or {}), viewError, inventoryError, blocks))
+        clients = ClientMap(Reply(data["clients"])[0] or {}) if "clients" in data else {}
+        return Assemble(sessions, inspected, measured, agents, clients)
+    except (KeyError, TypeError, AttributeError) as error:
+        raise RexError(f"rex do: unexpected snapshot result ({error!r})") from None
+
+
+def SpawnSnapshot(rex, deadline):
     sessions = RunJson(rex, "ls", "--json", deadline=deadline).get("sessions") or []
     sessionIds = [session["session_id"] for session in sessions]
 
@@ -184,18 +302,14 @@ def Snapshot(rex):
     def Enrich(method, target):
         try:
             return TerminalCall(rex, method, *target, deadline=deadline)
-        except (RexError, UnicodeDecodeError):
+        except RexError:
             return None
 
     def Status(target):
         return ReportedAgent(Enrich("program_status", target))
 
     def Foreground(target):
-        payload = Enrich("process", target)
-        foreground = payload.get("foreground") if isinstance(payload, dict) else None
-        if isinstance(foreground, dict) and (app := AgentName(foreground.get("name"))):
-            return {"app": app, "state": None, "source": "foreground"}
-        return None
+        return ForegroundAgent(Enrich("process", target))
 
     inspected = []
     targets = {}
@@ -222,9 +336,13 @@ def Snapshot(rex):
             if needsProcess:
                 fallback.append(target)
         agents.update(zip(fallback, pool.map(Foreground, fallback)))
+    return Assemble(sessions, inspected, measured, agents, clients)
 
+
+def Assemble(sessions, inspected, measured, agents, clients):
     result = []
-    for session, sessionId, (default, viewError, inventoryError, blocks) in zip(sessions, sessionIds, inspected):
+    for session, (default, viewError, inventoryError, blocks) in zip(sessions, inspected):
+        sessionId = session["session_id"]
         if default is None:
             legacy = Row(session, None, None, clients, viewError or (inventoryError if not blocks else None))
         else:
@@ -477,18 +595,26 @@ def Action(chunk):
         return KEYS[chunk]
     if len(chunk) == 1 and (index := ROW_KEYS.find(chr(chunk[0]))) >= 0:
         return index + 1
-    return None
+    if not (match := CSI_KEY.fullmatch(chunk)):
+        return None
+    code, modifiers = int(match[1] or 1), (int(match[2] or 1) - 1) & ~LOCK_MODIFIERS
+    if match[3] != b"u":
+        return {b"A": "up", b"B": "down"}[match[3]] if code == 1 and not modifiers else None
+    if KEYPAD_ZERO <= code <= KEYPAD_NINE and not modifiers:
+        return Action(str(code - KEYPAD_ZERO).encode())
+    return CSI_U_ACTIONS.get((code, modifiers))
 
 
 @contextmanager
 def Screen(fd, out):
     saved = termios.tcgetattr(fd)
     tty.setcbreak(fd)
-    out.write("\x1b[?1049h\x1b[?25l")
+    # kitty keeps one keyboard mode stack per screen, so push after entering the alternate screen and pop before leaving.
+    out.write("\x1b[?1049h" + KEYBOARD_PUSH + "\x1b[?25l")
     try:
         yield
     finally:
-        out.write("\x1b[?25h\x1b[?1049l")
+        out.write(KEYBOARD_POP + "\x1b[?25h\x1b[?1049l")
         out.flush()
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
@@ -618,12 +744,22 @@ def CheckAgentSnapshot():
     expected = (reported, {"app": "pi", "state": "done", "source": "program_status"},
                 None, foreground, None, None, foreground, None)
     calls = []
+    scripts = []
     clock = 100
     expire = False
+    scriptResult = None
 
-    def Fixture(argv, *, capture_output, text, timeout):
+    def Fixture(argv, *, input=None, env=None, capture_output, text, timeout):
         nonlocal clock
         assert argv[:2] == ["fixture-rex", "--autostart=false"]
+        if argv[2] == "do":
+            assert argv[3:] == ["-", "--json", "--timeout", SCRIPT_CALL_TIMEOUT] and input == SNAPSHOT_SCRIPT
+            assert env["REX_SERVER"] == "unix:/fixture" and not {"REX_SESSION", "REX_BLOCK"} & set(env), \
+                "rex do keeps the server and drops inherited default targets"
+            scripts.append(timeout)
+            if scriptResult is None:
+                return subprocess.CompletedProcess(argv, 1, "", 'Error: unknown command "do" for "rex"')
+            return subprocess.CompletedProcess(argv, 0, json.dumps(scriptResult), "")
         method = argv[6] if len(argv) >= 7 else argv[-1] if argv[2] == "api" else "ls"
         target = json.loads(argv[7])["block_id"] if len(argv) >= 8 else None
         stage = method.removeprefix(TERMINAL + ".")
@@ -654,8 +790,10 @@ def CheckAgentSnapshot():
             raise AssertionError(stage)
         return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
 
+    stale = {"REX_SESSION": "session:stale", "REX_BLOCK": "block:stale", "REX_SERVER": "unix:/fixture"}
     with (patch.object(subprocess, "run", side_effect=Fixture),
           patch.object(time, "monotonic", side_effect=lambda: clock),
+          patch.dict(os.environ, stale),
           patch(f"{__name__}.RunJson", wraps=RunJson) as rpc):
         session, = Snapshot("fixture-rex")["sessions"]
         assert "agent" not in session and session["block"]["block_id"] == "root"
@@ -671,7 +809,9 @@ def CheckAgentSnapshot():
         stages = [stage for stage, _, _ in calls]
         assert stages.index("client.list") < stages.index("program_status")
         assert stages.index("process") > len(stages) - 1 - stages[::-1].index("program_status")
-        assert all(call.kwargs["deadline"] == 110 for call in rpc.call_args_list), "single absolute deadline"
+        assert scripts == [SCRIPT_BUDGET], "script budget comes out of the snapshot deadline"
+        assert all(call.kwargs["deadline"] == 110 for call in rpc.call_args_list if call.args[1] != "do"), \
+            "fallback keeps the single absolute deadline"
         assert all(timeout == (6 if stage in ("program_status", "process") else 10)
                    for stage, _, timeout in calls), "remaining subprocess budget"
 
@@ -687,6 +827,51 @@ def CheckAgentSnapshot():
         assert all(block.get("agent") is None and block.get("size") and "error" not in block
                    for block in session["blocks"]), "expired enrichment keeps base data"
         assert not any(stage in ("program_status", "process") for stage, _, _ in calls), "expired requests never spawn"
+
+        def Tagged(payload=None, error=None):
+            return {"err": error} if error else {"ok": payload}
+
+        view = {"active_window_id": "w", "windows": [{"window_id": "w", "focused_block_id": "root",
+                                                      "layers": [{"blocks": inventory}]}]}
+        replies = {case: {
+            "size": Tagged({"columns": 46, "rows": 33, "owner": "client:fixture"}),
+            # Lua prints an empty array as {}.
+            "status": Tagged(error="timeout") if case == "status-fail" else Tagged(error="invalid UTF-8")
+            if case == "invalid-encoding" else Tagged({"records": records.get(case) or {}}),
+            "process": Tagged(error="process failed") if case == "process-fail"
+            else Tagged({"foreground": {"name": "zsh"}}),
+        } for case in cases}
+        script = {"sessions": [{"session": {"session_id": sessionId, "label": "fixture"}, "view": Tagged(view),
+                                "inventory": Tagged({"blocks": inventory}), "blocks": replies}],
+                  "clients": Tagged({"clients": [{"client_id": "client:fixture", "info": {"name": "Rex"}}]})}
+        clock, expire, scriptResult = 100, False, script
+        calls.clear()
+        scripts.clear()
+        session, = Snapshot("fixture-rex")["sessions"]
+        assert not calls and scripts == [SCRIPT_BUDGET], "one rex do process"
+        assert "agent" not in session and session["block"]["block_id"] == "root"
+        for case, block, agent in zip(cases, session["blocks"], expected):
+            assert block["block"]["block_id"] == case and block.get("agent") == agent, ("script", case)
+        assert all("error" not in block and block["size"]["columns"] == 46 and block["owner"]["name"] == "Rex"
+                   for block in session["blocks"]), "script failure isolation"
+
+        scriptResult = json.loads(json.dumps(script))
+        scriptResult["sessions"][0]["blocks"]["root"]["size"] = Tagged(error="size failed")
+        session, = Snapshot("fixture-rex")["sessions"]
+        assert session["block"] is None and session["error"] == "size failed" and not calls
+        assert session["blocks"][0]["error"] == "size failed" and "error" not in session["blocks"][1]
+
+        for empty in ({}, []):
+            scriptResult = {"sessions": empty}
+            assert Snapshot("fixture-rex") == {"sessions": []} and not calls, ("empty session list", empty)
+
+        for broken in ({"sessions": [{"session": {"session_id": sessionId}}]},
+                       {"sessions": [{"session": {}, "view": Tagged({}), "inventory": Tagged({}), "blocks": {}}]},
+                       {"sessions": False}, {"sessions": None}, {"sessions": "x"}, [], {}):
+            calls.clear()
+            scriptResult = broken
+            session, = Snapshot("fixture-rex")["sessions"]
+            assert calls and len(session["blocks"]) == len(cases), ("broken script result falls back", broken)
 
 
 def CheckChrome():
@@ -878,6 +1063,50 @@ def SelfCheck():
         os.close(writer)
     with os.fdopen(reader, "rb") as stream:
         assert list(KeyActions(stream.fileno())) == ["down", "enter", None, 2]
+    import io
+    import pty
+    import threading
+    from unittest.mock import patch
+    # Bytes from kitty 0.51.1 encode_key_for_tty with key_encoding_flags=1, plain and with Caps Lock or Num Lock.
+    kittyKeys = {
+        b"\x1b[27u": "quit", b"\x1b[27;65u": "quit", b"\x1b[27;129u": "quit", b"\x1b[91;5u": "quit",
+        b"\x1b[99;5u": "quit", b"\x1b[99;69u": "quit", b"\x1b[110;5u": "down", b"\x1b[110;133u": "down",
+        b"\x1b[112;5u": "up", b"\x1b[112;69u": "up", b"\x1b[106;5u": "enter", b"\x1b[109;5u": "enter",
+        b"\x1b[1;65A": "up", b"\x1b[1;129A": "up", b"\x1b[1;65B": "down", b"\x1b[57414u": "enter",
+        b"\x1b[57414;65u": "enter", b"\x1b[57414;129u": "enter", b"\x1b[57419u": "up", b"\x1b[57419;129u": "up",
+        b"\x1b[57420u": "down", b"\x1b[57408u": 9, b"\x1b[57408;129u": 9, b"\x1b[57400u": 1,
+        b"\x1b[57399u": None, b"\x1b[1;2A": None, b"\x1b[99;6u": None, b"\x1b[57414;5u": None,
+    }
+    assert {key: Action(key) for key in kittyKeys} == kittyKeys, "kitty keyboard protocol keys"
+    assert all(KeyLength(key) == len(key) for key in kittyKeys), "kitty keys are complete sequences"
+    realSelect = select.select
+    # Escape in disambiguate mode needs no wait; a sequence split right after its ESC still joins within 0.2 s.
+    for first, late, action, waits in ((b"\x1b[27u", b"", "quit", []), (b"\x1b", b"[A", "up", [0.2]),
+                                       (b"\x1b[", b"A", "up", [0.2])):
+        reader, writer = os.pipe()
+        timer = threading.Timer(0.03, os.write, (writer, late))
+        seen = []
+        try:
+            os.write(writer, first)
+            timer.start()
+            with patch.object(select, "select", side_effect=lambda *args: seen.append(args[3]) or realSelect(*args)):
+                assert next(KeyActions(reader)) == action, first
+            assert seen == waits, (first, seen)
+        finally:
+            timer.join()
+            os.close(reader)
+            os.close(writer)
+    master, slave = pty.openpty()
+    try:
+        painted = io.StringIO()
+        with Screen(slave, painted):
+            pass
+        text = painted.getvalue()
+        assert text.index("\x1b[?1049h") < text.index(KEYBOARD_PUSH) < text.index(KEYBOARD_POP) \
+            < text.index("\x1b[?1049l"), "keyboard mode lives on the alternate screen"
+    finally:
+        os.close(master)
+        os.close(slave)
     import re
     rows = [{**owned, "block": {**owned["block"], "id": f"{index:06x}", "focused": index == 9}}
             for index in range(40)]
