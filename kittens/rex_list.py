@@ -3,8 +3,8 @@
 Stdlib only: it runs in kitty's embedded Python (no websockets) and in any python3.
 """
 
+import base64
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import json
 import os
@@ -12,6 +12,8 @@ from pathlib import Path
 import re
 import select
 import shutil
+import socket
+import struct
 import subprocess
 import sys
 import termios
@@ -23,7 +25,7 @@ TERMINAL = "com.superlogical.terminal"
 DEFAULT_REX = (Path.home() / "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current"
                / "Rex Server.app/Contents/MacOS/rex")
 HEADER = "rex"
-FOOTER = "enter  j/k  1-9 A-Z  q"
+FOOTER = "space  enter  j/k  1-9 A-Z  ctrl+/  q"
 LOADING = "rex \u2026"
 EMPTY = "no terminals"
 RESET = "\x1b[22;39m"
@@ -34,8 +36,32 @@ TOP_CORNERS = "\u256d\u256e"
 BOTTOM_CORNERS = "\u2570\u256f"
 ROW_KEYS = "123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 FOCUSED_MARK = "\u25cf"
+CHECK_MARK = "\u2713"
+RED = "\x1b[31m"
+# The preview box shows the cursor row's last screen when the picker is at least this wide; ctrl+/ toggles it.
+PREVIEW_COLUMNS = 100
+PREVIEW_BUDGET = 0.25
+# Raw bytes read from the end of a block's output, whatever size the block reports, and pages allowed for them.
+PREVIEW_BYTES = 262144
+PREVIEW_PAGES = 16
+BLOB_PAGE_BYTES = 262144
+# Block output is written into a kitty window that has remote control on, so only SGR survives: any other escape
+# sequence, such as DCS @kitty-cmd, would be acted on by kitty.
+PREVIEW_TOKEN = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|.", re.S)
+SGR = re.compile(r"\x1b\[[0-9;:]*m")
 RPC_TIMEOUT = 10
-# The snapshot script gets this much of RPC_TIMEOUT; the parallel CLI loader gets the rest if it fails.
+# The picker first asks the local Rex server directly over its control WebSocket, the socket and API revision the
+# relay uses. Each loader gets a slice of RPC_TIMEOUT; when one fails the next takes over: the `rex do` script, then
+# the parallel CLI loader.
+CONTROL_SOCKET = Path.home() / "Library/Application Support/rex/server.sock"
+CONTROL_PROTOCOL = "rex.control.v1"
+CONTROL_REVISION = 24
+CONTROL_BUDGET = 1
+# Requests in flight at once. Sixteen of them fit the 8 KiB Unix socket buffers, so writes never wait on reads.
+CONTROL_BATCH = 16
+MAX_CONTROL_MESSAGE = 1048576
+MAX_CONTROL_HEADER = 16384
+WEBSOCKET_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 SCRIPT_BUDGET = 4
 SCRIPT_CALL_TIMEOUT = "1s"
 # One `rex do` process and connection replaces a CLI spawn per request. Every reply is tagged
@@ -87,7 +113,8 @@ STATE_MARKS = {
 KEYS = {
     b"\x1b[A": "up", b"\x1bOA": "up", b"k": "up", b"\x10": "up",
     b"\x1b[B": "down", b"\x1bOB": "down", b"j": "down", b"\x0e": "down",
-    b"\r": "enter", b"\n": "enter", b"\x1b": "quit", b"q": "quit", b"\x03": "quit",
+    b"\r": "enter", b"\n": "enter", b"\x1b": "quit", b"q": "quit", b"\x03": "quit", b"\x1f": "preview",
+    b" ": "check",
 }
 # kitty keyboard protocol flag 1 (disambiguate): Escape arrives as CSI 27 u, so a lone ESC byte is always the start of
 # a sequence and the picker never has to guess. Terminals without the protocol ignore it and keep legacy bytes.
@@ -97,17 +124,171 @@ KEYBOARD_POP = "\x1b[<u"
 # code points, and separates Ctrl+[ / Ctrl+J / Ctrl+M from Escape and Enter. Codes and modifiers are kitty's.
 CSI_KEY = re.compile(rb"\x1b\[(\d*)(?:;(\d+))?([ABu])")
 LOCK_MODIFIERS = 64 | 128
+SHIFT = 1
 CTRL = 4
 CSI_U_ACTIONS = {
     (27, 0): "quit", (99, CTRL): "quit", (91, CTRL): "quit",
     (110, CTRL): "down", (112, CTRL): "up", (106, CTRL): "enter", (109, CTRL): "enter",
-    (57414, 0): "enter", (57419, 0): "up", (57420, 0): "down",
+    (57414, 0): "enter", (57419, 0): "up", (57420, 0): "down", (47, CTRL): "preview", (13, SHIFT): "open-here",
 }
 KEYPAD_ZERO, KEYPAD_NINE = 57399, 57408
 
 
 class RexError(Exception):
     pass
+
+
+class ControlUnavailable(RexError):
+    pass
+
+
+class Control:
+    # One short-lived Rex control connection: the part of RFC 6455 that JSON text messages over the Unix socket need.
+    def __init__(self, deadline):
+        # The CLI honours these two; the direct socket is only the same server when neither is set.
+        if os.environ.get("REX_SERVER") or os.environ.get("REX_BIN"):
+            raise ControlUnavailable("REX_SERVER or REX_BIN selects how Rex is reached")
+        import hashlib
+
+        self.deadline = deadline
+        self.buffer = bytearray()
+        self.requestId = 0
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self.Limit()
+            self.sock.connect(str(CONTROL_SOCKET))
+            key = base64.b64encode(os.urandom(16)).decode()
+            self.Limit()
+            self.sock.sendall((
+                "GET /api/control HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+                f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n"
+                f"Sec-WebSocket-Protocol: {CONTROL_PROTOCOL}\r\n\r\n").encode())
+            while b"\r\n\r\n" not in self.buffer and len(self.buffer) <= MAX_CONTROL_HEADER:
+                self.Fill()
+            head, terminator, rest = bytes(self.buffer).partition(b"\r\n\r\n")
+            if not terminator or len(head) > MAX_CONTROL_HEADER:
+                raise ControlUnavailable("Rex control handshake is too long")
+            lines = head.decode("latin-1").split("\r\n")
+            headers = {}
+            for name, _, value in (line.partition(":") for line in lines[1:]):
+                headers.setdefault(name.strip().lower(), []).append(value.strip())
+            accept = base64.b64encode(hashlib.sha1((key + WEBSOCKET_GUID).encode()).digest()).decode()
+            # Each of these may appear once; Connection may be split over several lines.
+            if (lines[0].split(" ")[:2] != ["HTTP/1.1", "101"]
+                    or [value.lower() for value in headers.get("upgrade", [])] != ["websocket"]
+                    or "upgrade" not in [token.strip().lower() for value in headers.get("connection", [])
+                                         for token in value.split(",")]
+                    or headers.get("sec-websocket-accept") != [accept]
+                    or headers.get("sec-websocket-protocol") != [CONTROL_PROTOCOL]
+                    or "sec-websocket-extensions" in headers):
+                raise ControlUnavailable(f"Rex refused the control connection ({lines[0]})")
+            self.buffer = bytearray(rest)
+            self.Frame(1, json.dumps({
+                "type": "hello", "api_revision": CONTROL_REVISION, "api_min_revision": CONTROL_REVISION,
+                "client": {"kind": "cli", "name": "kitty-rex-picker"}}).encode())
+            welcome = self.Receive()
+            revision = welcome.get("api_revision")
+            if (welcome.get("type"), welcome.get("protocol")) != ("welcome", CONTROL_PROTOCOL) \
+                    or type(revision) is not int or revision != CONTROL_REVISION:
+                raise ControlUnavailable(f"Rex API revision {CONTROL_REVISION} required")
+        except BaseException:
+            self.sock.close()
+            raise
+
+    def Limit(self):
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise ControlUnavailable("Rex control deadline exceeded")
+        self.sock.settimeout(remaining)
+
+    def Fill(self):
+        self.Limit()
+        chunk = self.sock.recv(65536)
+        if not chunk:
+            raise ControlUnavailable("Rex closed the control connection")
+        self.buffer += chunk
+
+    def Need(self, size):
+        while len(self.buffer) < size:
+            self.Fill()
+
+    def Frame(self, opcode, payload):
+        size = len(payload)
+        head = bytes([0x80 | opcode])
+        head += bytes([0x80 | size]) if size < 126 else b"\xfe" + struct.pack(">H", size) if size < 65536 \
+            else b"\xff" + struct.pack(">Q", size)
+        mask = os.urandom(4)
+        masked = int.from_bytes(payload, "big") ^ int.from_bytes((mask * (size // 4 + 1))[:size], "big")
+        self.Limit()
+        self.sock.sendall(head + mask + masked.to_bytes(size, "big"))
+
+    def Receive(self):
+        message = None
+        while True:
+            self.Need(2)
+            first, second = self.buffer[0], self.buffer[1]
+            final, opcode, size, offset = first & 0x80, first & 0x0f, second & 0x7f, 2
+            if size > 125:
+                offset = 4 if size == 126 else 10
+                self.Need(offset)
+                size = int.from_bytes(self.buffer[2:offset], "big")
+                if size < (126 if offset == 4 else 65536):
+                    raise ControlUnavailable("unexpected Rex control frame length")
+            control = opcode >= 8
+            # Reserved bits, a masked server frame, an opcode outside text/continuation/close/ping/pong, a fragmented
+            # or long control frame, continuation out of order, or a message beyond the limit. A ping between two
+            # fragments is not part of the message it interrupts.
+            if (first & 0x70 or second & 0x80 or opcode not in (0, 1, 8, 9, 10) or (control and (not final or offset > 2))
+                    or (not control and ((opcode == 0) == (message is None)
+                                         or size + len(message or b"") > MAX_CONTROL_MESSAGE))):
+                raise ControlUnavailable("unexpected Rex control frame")
+            self.Need(offset + size)
+            payload = bytes(self.buffer[offset:offset + size])
+            del self.buffer[:offset + size]
+            if opcode == 8:
+                self.Close()
+                raise ControlUnavailable("Rex closed the control connection")
+            if opcode == 9:
+                self.Frame(10, payload)
+            elif not control:
+                message = (message or bytearray()) + payload
+                if final:
+                    # json.loads would also accept UTF-16 and UTF-32 bytes; a text message is UTF-8.
+                    value = json.loads(message.decode("utf-8"))
+                    if not isinstance(value, dict):
+                        raise ControlUnavailable("unexpected Rex control message")
+                    return value
+
+    def Call(self, requests):
+        replies = []
+        for start in range(0, len(requests), CONTROL_BATCH):
+            pending = {}
+            for method, payload in requests[start:start + CONTROL_BATCH]:
+                self.requestId += 1
+                pending[str(self.requestId)] = None
+                self.Frame(1, json.dumps({"type": "request", "id": str(self.requestId), "method": method,
+                                          "payload": payload}, separators=(",", ":")).encode())
+            while None in pending.values():
+                message = self.Receive()
+                if message.get("type") != "response" or message.get("id") not in pending:
+                    continue
+                error, payload = message.get("error"), message.get("payload")
+                if isinstance(error, dict):
+                    pending[message["id"]] = {"err": str(error.get("message") or error.get("code") or "failed"),
+                                              "code": error.get("code"), "status": error.get("status")}
+                elif isinstance(payload, dict):
+                    pending[message["id"]] = {"ok": payload}
+                else:
+                    raise ControlUnavailable("unexpected Rex control response")
+            replies.extend(pending.values())
+        return replies
+
+    def Close(self):
+        try:
+            self.Frame(8, struct.pack(">H", 1000))
+        except (OSError, RexError):
+            pass
+        self.sock.close()
 
 
 def RexBinary():
@@ -235,9 +416,55 @@ def ForegroundAgent(payload):
 def Snapshot(rex):
     deadline = time.monotonic() + RPC_TIMEOUT
     try:
+        return ControlSnapshot(min(deadline, time.monotonic() + CONTROL_BUDGET))
+    except RexError:
+        pass
+    try:
         return ScriptSnapshot(rex, min(deadline, time.monotonic() + SCRIPT_BUDGET))
     except RexError:
         return SpawnSnapshot(rex, deadline)
+
+
+@contextmanager
+def ControlSession(deadline):
+    # Anything unexpected on the wire becomes ControlUnavailable, so callers fall back to the rex CLI.
+    try:
+        control = Control(deadline)
+        try:
+            yield control
+        finally:
+            control.Close()
+    except (OSError, ValueError, LookupError, TypeError, AttributeError, struct.error) as error:
+        raise ControlUnavailable(f"Rex control connection: {error!r}") from None
+
+
+def ControlSnapshot(deadline):
+    with ControlSession(deadline) as control:
+        sessions = Reply(control.Call([("session.list", {})])[0])[0]["sessions"]
+        # A session-scoped call only works once session.attach has answered, so each step is its own round trip, and
+        # a session that could not be attached reports that error for its inventory too.
+        attached = control.Call([("session.attach", {"session_id": session["session_id"]}) for session in sessions])
+        listed = iter(control.Call([("session.list_blocks", {"session_id": session["session_id"]})
+                                    for session, attach in zip(sessions, attached) if "ok" in attach]))
+        entries, targets = [], []
+        for session, attach in zip(sessions, attached):
+            view = {"ok": attach["ok"].get("view")} if "ok" in attach else attach
+            inventory = next(listed) if "ok" in attach else attach
+            entry = {"session": session, "view": view, "inventory": inventory, "blocks": {}}
+            entries.append(entry)
+            for block in ListBlocks(view.get("ok") or {}, (inventory.get("ok") or {}).get("blocks") or []):
+                targets.append((entry["blocks"], block["block_id"],
+                                {"session_id": session["session_id"], "block_id": block["block_id"], "args": {}}))
+        replies = iter(control.Call([(f"{TERMINAL}.{method}", target) for _, _, target in targets
+                                     for method in ("size", "program_status", "process")]))
+        owned = False
+        for blocks, blockId, _ in targets:
+            blocks[blockId] = {"size": next(replies), "status": next(replies), "process": next(replies)}
+            owned = owned or bool((blocks[blockId]["size"].get("ok") or {}).get("owner"))
+        data = {"sessions": entries}
+        if owned:
+            data["clients"] = control.Call([("client.list", {})])[0]
+        return FromEnvelopes(data)
 
 
 def Reply(value):
@@ -249,8 +476,12 @@ def Reply(value):
 def ScriptSnapshot(rex, deadline):
     # rex do resolves a default target from these, and fails when it names a session or block this server lacks.
     env = {key: value for key, value in os.environ.items() if key not in ("REX_SESSION", "REX_BLOCK")}
-    data = RunJson(rex, "do", "-", "--json", "--timeout", SCRIPT_CALL_TIMEOUT, deadline=deadline,
-                   script=SNAPSHOT_SCRIPT, env=env)
+    return FromEnvelopes(RunJson(rex, "do", "-", "--json", "--timeout", SCRIPT_CALL_TIMEOUT, deadline=deadline,
+                                 script=SNAPSHOT_SCRIPT, env=env))
+
+
+def FromEnvelopes(data):
+    # data is what SNAPSHOT_SCRIPT returns; ControlSnapshot builds the same shape from its own replies.
     sessions, inspected, measured, agents = [], [], {}, {}
     try:
         # Lua prints an empty array as {}; anything else that is not a list is a broken result.
@@ -279,7 +510,7 @@ def ScriptSnapshot(rex, deadline):
         clients = ClientMap(Reply(data["clients"])[0] or {}) if "clients" in data else {}
         return Assemble(sessions, inspected, measured, agents, clients)
     except (KeyError, TypeError, AttributeError) as error:
-        raise RexError(f"rex do: unexpected snapshot result ({error!r})") from None
+        raise RexError(f"unexpected Rex snapshot result ({error!r})") from None
 
 
 def SpawnSnapshot(rex, deadline):
@@ -310,6 +541,8 @@ def SpawnSnapshot(rex, deadline):
 
     def Foreground(target):
         return ForegroundAgent(Enrich("process", target))
+
+    from concurrent.futures import ThreadPoolExecutor
 
     inspected = []
     targets = {}
@@ -373,15 +606,118 @@ def SelectedCursor(rows, selected):
                  if (item.get("session_id"), (item.get("block") or {}).get("block_id")) == selected), 0)
 
 
-def Refresh(rex, row):
-    size = TerminalSize(rex, row["session_id"], row["block"]["block_id"])
-    clients = {}
-    if size.get("owner"):
-        try:
-            clients = Clients(rex)
-        except RexError:
-            pass
+def Refresh(rex, row, deadline=None):
+    deadline = deadline or time.monotonic() + RPC_TIMEOUT
+    try:
+        size, clients = ControlRefresh(row, min(deadline, time.monotonic() + CONTROL_BUDGET))
+    except ControlUnavailable:
+        size = TerminalSize(rex, row["session_id"], row["block"]["block_id"], deadline)
+        clients = {}
+        if size.get("owner"):
+            try:
+                clients = Clients(rex, deadline=deadline)
+            except RexError:
+                pass
     return {**Row(row, row["block"], size, clients), "agent": row.get("agent")}
+
+
+def ControlRefresh(row, deadline):
+    target = {"session_id": row["session_id"], "block_id": row["block"]["block_id"], "args": {}}
+    with ControlSession(deadline) as control:
+        # A failed request is Rex's answer about this block, the same RexError the CLI would report; only trouble
+        # with the connection itself sends Refresh to the CLI.
+        for method, payload in (("session.attach", {"session_id": row["session_id"]}), (f"{TERMINAL}.size", target)):
+            reply, = control.Call([(method, payload)])
+            if "err" in reply:
+                raise RexError(reply["err"])
+        size = reply["ok"]
+        # A size the row cannot be built from is a compatibility problem, which the CLI gets to answer.
+        if type(size.get("columns")) is not int or type(size.get("rows")) is not int \
+                or not isinstance(size.get("owner"), (str, type(None))):
+            raise ControlUnavailable("unexpected terminal size")
+        clients = control.Call([("client.list", {})])[0] if size.get("owner") else {}
+        return size, ClientMap(clients.get("ok") or {})
+
+
+def Preview(row, deadline):
+    target = {"session_id": row["session_id"], "block_id": row["block"]["block_id"]}
+    with ControlSession(deadline) as control:
+        def Call(method, payload):
+            reply, = control.Call([(method, payload)])
+            if "err" in reply:
+                raise RexError(reply["err"])
+            return reply["ok"]
+
+        def Page(offset, size):
+            page = Call(f"{TERMINAL}.blob_read", {**target, "args": {"id": blobId, "offset": offset, "max_bytes": size}})
+            data, eof = page.get("data"), page.get("eof")
+            if page.get("id") != blobId or page.get("total", total) != total or not isinstance(data, str) \
+                    or type(eof) is not bool or not (data or eof):
+                raise ControlUnavailable("unexpected terminal blob page")
+            return data, eof
+
+        Call("session.attach", {"session_id": row["session_id"]})
+        head = Call(f"{TERMINAL}.format", {**target, "args": {"format": "vt", "trim": True, "max_bytes": 1024}})
+        text, total, blobId = head.get("content"), head.get("total"), head.get("id")
+        if not isinstance(text, str) or (blobId is None and total not in (None, len(text.encode()))):
+            raise ControlUnavailable("unexpected terminal format reply")
+        partial = False
+        if blobId is not None:
+            known = len(text.encode())
+            if type(blobId) is not int or blobId <= 0 or type(total) is not int or total < known:
+                raise ControlUnavailable("unexpected terminal format reply")
+            offset = max(known, total - PREVIEW_BYTES)
+            partial = offset > known
+            if partial:
+                # Rex answers a read that starts on a continuation byte with U+FFFD, the same character a real U+FFFD
+                # reads as. A read that starts with any other character proves a character boundary. Eight bytes
+                # cover three continuation bytes and one real U+FFFD.
+                for _ in range(8):
+                    if not Page(offset, 64)[0].startswith("\ufffd"):
+                        break
+                    offset += 1
+                else:
+                    raise ControlUnavailable("no character boundary near the end of the output")
+            chunks = [] if partial else [text]
+            for _ in range(PREVIEW_PAGES):
+                data, eof = Page(offset, BLOB_PAGE_BYTES)
+                offset += len(data.encode())
+                if eof and offset != total:
+                    raise ControlUnavailable("terminal blob does not match its total")
+                chunks.append(data)
+                if eof:
+                    break
+            else:
+                raise ControlUnavailable("terminal blob has too many pages")
+            text = "".join(chunks)
+    # A tail that starts mid-output starts mid-line.
+    lines = text.split("\r\n")[1 if partial else 0:]
+    while lines and not SGR.sub("", lines[-1]).strip():
+        lines.pop()
+    return lines
+
+
+def PreviewBody(row):
+    try:
+        return {"lines": Preview(row, time.monotonic() + PREVIEW_BUDGET)}
+    except ControlUnavailable as error:
+        return {"message": f"no preview: {error}", "style": DIM}
+    except RexError as error:
+        return {"message": str(error), "style": RED}
+
+
+def PreviewKey(row):
+    return row.get("session_id"), (row.get("block") or {}).get("block_id")
+
+
+def PreviewFor(row, body):
+    size = row.get("size") or {}
+    dims = f"{size.get('columns')}x{size.get('rows')}" if size else ""
+    title = "  ".join(part for part in ((row.get("agent") or {}).get("app") or "terminal", BlockShort(row), dims)
+                      if part)
+    if not row.get("block"):
+        body = {"message": row.get("error") or "no terminal", "style": RED}
+    return {"title": title, **(body or {"message": "\u2026", "style": DIM})}
 
 
 def ShortId(value):
@@ -517,17 +853,17 @@ def SessionHeads(rows, width):
     return heads
 
 
-def RowLine(row, key, session, group, widths, width, reverse):
+def RowLine(row, key, session, group, widths, width, reverse, checked=False):
     sessionWidth, blockWidth, stateWidth, appWidth = widths
     agent = row.get("agent") or {}
     state = agent.get("state")
     glyph, stateStyle = STATE_MARKS.get(state, STATE_MARKS["idle"]) if state else ("", "")
     mark = FOCUSED_MARK if (row.get("block") or {}).get("focused") else " "
-    note = row.get("error") or (OwnerText(row["owner"]) if row.get("owner") else "")
+    note = Note(row)
     noteStyle = "\x1b[31m" if row.get("error") else "\x1b[2;33m" if row.get("owner") else ""
     parts = [
         (key, 1, DIM),
-        (" ", 1, ""),
+        (CHECK_MARK if checked else " ", 1, "\x1b[32m" if checked else ""),
         (mark, 1, "\x1b[33m" if mark == FOCUSED_MARK else ""),
         (" ", 1, ""),
     ]
@@ -555,10 +891,63 @@ def FrameLine(parts, width, corners=""):
     return line + DimGlyph(corners[1]) if corners else line
 
 
-def Render(rows, cursor, terminalSize, status):
+def Note(row):
+    return row.get("error") or (OwnerText(row["owner"]) if row.get("owner") else "")
+
+
+def ListWidth(rows):
+    note = max((CellWidth(Note(row)) for row in rows), default=0)
+    return 6 + sum(cells + 1 for cells in ColumnWidths(rows, sys.maxsize) if cells) + (note + 1 if note else 0)
+
+
+def PreviewLayout(rows, terminalSize):
+    # The list box's width when a preview box of at least 24 columns fits beside it, else None.
     width, height = terminalSize
-    if height < 1 or width < 1:
+    listWidth = max(CellWidth(FOOTER) + 6, min(ListWidth(rows), width // 2))
+    return listWidth if height >= 3 and width - listWidth - 1 >= 24 else None
+
+
+def PreviewLine(text, width):
+    kept, used = [], 0
+    for token in PREVIEW_TOKEN.findall(text):
+        if len(token) > 1:
+            if SGR.fullmatch(token):
+                kept.append(token)
+            continue
+        if unicodedata.category(token) in ("Cc", "Cf", "Cs", "Zl", "Zp") or token in "\ufe0e\ufe0f":
+            continue
+        cells = CharCells(token)
+        if used + cells > width:
+            break
+        # A zero-width mark before any character would combine with the box edge.
+        if cells or used:
+            kept.append(token)
+            used += cells
+    return "".join(kept) + "\x1b[0m"
+
+
+def PreviewBox(preview, left, right, height):
+    # left and right are the screen columns of the box edges. Each line moves the cursor there itself, so text whose
+    # width kitty counts differently from CharCells cannot shift the right edge.
+    inner = right - left - 1
+    title = Fit(preview["title"], max(0, inner - 4)).rstrip()
+    if "lines" in preview:
+        body = [PreviewLine(line, inner) for line in preview["lines"][-(height - 2):]] or [Paint("empty", inner, DIM)]
+    else:
+        body = [Paint(preview["message"], inner, preview["style"])]
+    body += [""] * (height - 2 - len(body))
+    start, edge = f"\x1b[{left}G", DimGlyph(VERTICAL)
+    return ([start + FrameLine([(title, CellWidth(title), "\x1b[1m")], inner + 2, TOP_CORNERS)]
+            + [f"{start}{edge}{line}\x1b[{right}G{edge}" for line in body]
+            + [start + DimGlyph(BOTTOM_CORNERS[0] + RULE * inner + BOTTOM_CORNERS[1])])
+
+
+def Render(rows, cursor, terminalSize, status, preview=None, checked=frozenset()):
+    total, height = terminalSize
+    if height < 1 or total < 1:
         return ""
+    layout = PreviewLayout(rows, terminalSize) if preview else None
+    width = layout or total
     boxed = height >= 3 and width >= 24
     showStatus = bool(status) and height >= 4
     showHeader = height >= 2
@@ -580,14 +969,18 @@ def Render(rows, cursor, terminalSize, status):
         row = rows[index]
         group = index == first or row["session_id"] != rows[index - 1]["session_id"]
         key = ROW_KEYS[index:index + 1] or " "
-        line = RowLine(row, key, heads[row["session_id"]], group, widths, innerWidth, index == cursor)
+        line = RowLine(row, key, heads[row["session_id"]], group, widths, innerWidth, index == cursor,
+                       PreviewKey(row) in checked)
         lines.append(edge + line + edge)
     if showStatus:
         lines.append(edge + Paint(status, innerWidth, "\x1b[33m") + edge)
     if showFooter:
         lines.append(FrameLine([(FOOTER, len(FOOTER), DIM)], width, BOTTOM_CORNERS) if boxed
                      else Paint(FOOTER, width, DIM))
-    return "\r\n".join(lines)
+    if not layout:
+        return "\r\n".join(lines)
+    lines += [""] * (height - len(lines))
+    return "\r\n".join(line + side for line, side in zip(lines, PreviewBox(preview, width + 2, total, height)))
 
 
 def Action(chunk):
@@ -614,7 +1007,7 @@ def Screen(fd, out):
     try:
         yield
     finally:
-        out.write(KEYBOARD_POP + "\x1b[?25h\x1b[?1049l")
+        out.write(KEYBOARD_POP + "\x1b[?7h\x1b[?25h\x1b[?1049l")
         out.flush()
         termios.tcsetattr(fd, termios.TCSADRAIN, saved)
 
@@ -646,7 +1039,8 @@ def KeyLength(pending):
     return 0
 
 
-def KeyActions(fd):
+def KeyActions(fd, unread=None):
+    # unread, when given, holds the bytes read but not yet turned into actions, which select() on fd cannot see.
     pending = b""
     while pending or (pending := ReadKey(fd)):
         length = KeyLength(pending)
@@ -661,8 +1055,10 @@ def KeyActions(fd):
                 pending += more
                 continue
             length = len(pending)
-        yield Action(pending[:length])
-        pending = pending[length:]
+        action, pending = Action(pending[:length]), pending[length:]
+        if unread is not None:
+            unread[:] = pending
+        yield action
 
 
 def Pause(text, fd=None, out=None):
@@ -684,16 +1080,65 @@ def Pick(fd=None, out=None):
             print(Describe(row), file=out)
         return None
     with Screen(fd, out):
-        Draw(out, LOADING)
+        # No autowrap: a character kitty draws wider than CharCells counts is clipped instead of pushing rows down.
+        Draw(out, "\x1b[?7l" + LOADING)
         rex = RexBinary()
         rows = Rows(Snapshot(rex))
-        actions = KeyActions(fd)
-        cursor, status = 0, ""
+        unread = bytearray()
+        actions = KeyActions(fd, unread)
+        cursor, status, show, previews, checked = 0, "", None, {}, set()
         while True:
-            Draw(out, Render(rows, cursor, os.get_terminal_size(fd), status))
+            size = os.get_terminal_size(fd)
+            row = rows[cursor] if rows else {}
+            # A re-snapshot can drop checked blocks.
+            checked &= {PreviewKey(item) for item in rows if item.get("block")}
+            wanted = bool(rows) and (size.columns >= PREVIEW_COLUMNS if show is None else show)
+            visible = wanted and PreviewLayout(rows, size) is not None
+            preview = PreviewFor(row, previews.get(PreviewKey(row))) if visible else None
+            selection = f"{len(checked)} selected  enter tabs  shift+enter here" if checked else ""
+            Draw(out, Render(rows, cursor, size, status or selection, preview, checked))
+            # One fetch per block and picker run, started only while no key is waiting. A key that arrives during
+            # a fetch waits for it: 2 ms typically, 24 ms at 100k lines, PREVIEW_BUDGET at most.
+            if visible and row.get("block") and PreviewKey(row) not in previews \
+                    and not (unread or select.select([fd], [], [], 0)[0]):
+                previews[PreviewKey(row)] = PreviewBody(row)
+                continue
             action = next(actions, "quit")
             if action == "quit" or not rows:
                 return None
+            if action == "preview":
+                show = not wanted
+                continue
+            if action == "check":
+                if not os.environ.get("KITTY_WINDOW_ID"):
+                    status = "opening several blocks needs kitty"
+                elif row.get("block"):
+                    checked ^= {PreviewKey(row)}
+                    status = ""
+                else:
+                    status = f"cannot select {TargetLabel(row)}: {row.get('error')}"
+                continue
+            if action in ("enter", "open-here") and checked:
+                deadline, picked, failed = time.monotonic() + RPC_TIMEOUT, [], []
+                for item in rows:
+                    if PreviewKey(item) in checked:
+                        try:
+                            picked.append(Refresh(rex, item, deadline))
+                        except RexError as error:
+                            failed.append(f"{TargetLabel(item)}: {error}")
+                # The rows that refreshed open; the others are reported with what opening says. With none left the
+                # picker stays open, as it does for one row.
+                if not picked:
+                    status = "cannot open " + "; ".join(failed)
+                    rows = Rows(Snapshot(rex))
+                    cursor = SelectedCursor(rows, PreviewKey(row))
+                    continue
+                if owned := [item for item in picked if item.get("owner")]:
+                    warning = WarningLine(owned[0]) if len(owned) == 1 else \
+                        f"{len(owned)} blocks are held by other clients; kitty shows each owner's layout"
+                    Draw(out, Render(rows, cursor, os.get_terminal_size(fd), "warning: " + warning, preview, checked))
+                    time.sleep(1.0)
+                return picked, "here" if action == "open-here" else "tabs", failed
             if action in ("up", "down"):
                 cursor = (cursor + (1 if action == "down" else -1)) % len(rows)
                 status = ""
@@ -702,7 +1147,7 @@ def Pick(fd=None, out=None):
                 if action > len(rows):
                     continue
                 cursor = action - 1
-            elif action != "enter":
+            elif action not in ("enter", "open-here"):
                 continue
             row = rows[cursor]
             if not row.get("block"):
@@ -718,18 +1163,17 @@ def Pick(fd=None, out=None):
                 continue
             rows[cursor] = row
             if row.get("owner"):
-                Draw(out, Render(rows, cursor, os.get_terminal_size(fd), "warning: " + WarningLine(row)))
+                # A row picked by its key may differ from the one the last frame previewed; it gets its own cached
+                # preview or none, and no fetch delays the attach.
+                body = previews.get(PreviewKey(row))
+                Draw(out, Render(rows, cursor, os.get_terminal_size(fd), "warning: " + WarningLine(row),
+                                 PreviewFor(row, body) if preview and body else None, checked))
                 time.sleep(1.0)
-            return row
+            return [row], "attach", []
 
 
-def CheckAgentSnapshot():
-    from collections import Counter
-    from unittest.mock import patch
-
-    sessionId = "session:fixture"
+def AgentFixtures():
     cases = ("root", "subtree", "ambiguous", "empty", "status-fail", "process-fail", "unnamed", "invalid-encoding")
-    inventory = [{"creator_name": TERMINAL, "block_id": case, "label": "shell"} for case in cases]
     records = {
         "root": [{"app": "ignored", "effective_app": "claude-code", "state": "working"},
                  {"id": "test", "app": "other", "state": "blocked"}],
@@ -743,6 +1187,16 @@ def CheckAgentSnapshot():
     foreground = {"app": "zsh", "state": None, "source": "foreground"}
     expected = (reported, {"app": "pi", "state": "done", "source": "program_status"},
                 None, foreground, None, None, foreground, None)
+    return cases, records, reported, foreground, expected
+
+
+def CheckAgentSnapshot():
+    from collections import Counter
+    from unittest.mock import patch
+
+    sessionId = "session:fixture"
+    cases, records, reported, foreground, expected = AgentFixtures()
+    inventory = [{"creator_name": TERMINAL, "block_id": case, "label": "shell"} for case in cases]
     calls = []
     scripts = []
     clock = 100
@@ -794,6 +1248,7 @@ def CheckAgentSnapshot():
     with (patch.object(subprocess, "run", side_effect=Fixture),
           patch.object(time, "monotonic", side_effect=lambda: clock),
           patch.dict(os.environ, stale),
+          patch(f"{__name__}.Control", side_effect=ControlUnavailable("the CLI loaders are under test")),
           patch(f"{__name__}.RunJson", wraps=RunJson) as rpc):
         session, = Snapshot("fixture-rex")["sessions"]
         assert "agent" not in session and session["block"]["block_id"] == "root"
@@ -874,6 +1329,630 @@ def CheckAgentSnapshot():
             assert calls and len(session["blocks"]) == len(cases), ("broken script result falls back", broken)
 
 
+def CheckControl():
+    import hashlib
+    import tempfile
+    import threading
+    from unittest.mock import patch
+
+    sessionId = "session:fixture"
+    cases, records, _, _, expected = AgentFixtures()
+    inventory = [{"creator_name": TERMINAL, "block_id": case, "label": "shell"} for case in cases]
+    # The last block is detached: only session.list_blocks knows it.
+    view = {"active_window_id": "w", "windows": [{"window_id": "w", "focused_block_id": "root",
+                                                  "layers": [{"blocks": inventory[:-1]}]}]}
+    welcome = {"type": "welcome", "protocol": CONTROL_PROTOCOL, "api_revision": CONTROL_REVISION}
+    switching = ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n"
+                 "Sec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: " + CONTROL_PROTOCOL + "\r\n\r\n")
+
+    def Rex(method, payload, state):
+        state["methods"].append(method)
+        target = payload.get("block_id")
+        if method == "session.list":
+            return {"sessions": [{"session_id": sessionId, "label": "fixture"}]}
+        if method == "session.attach":
+            # Like Rex, a scoped request that was already on the wire when attach arrived does not see it.
+            state["attached"] = "late" if state["pipelined"] else True
+            return {"client_id": "client:me", "view": view}
+        if state.get("attached") is not True:
+            return {"code": "conflict", "message": "stream is not attached", "status": 409}
+        if method == "session.list_blocks":
+            return {"blocks": inventory}
+        if method == "client.list":
+            return {"clients": [{"client_id": "client:fixture", "info": {"name": "Rex"}}]}
+        if method.endswith(".size"):
+            return state.get("size", {"columns": 46, "rows": 33, "owner": state.get("owner", "client:fixture")})
+        if method.endswith(".program_status"):
+            if target in ("status-fail", "invalid-encoding"):
+                return {"code": "unavailable", "message": "status failed", "status": 503}
+            return {"records": records.get(target, [])}
+        if target == "process-fail":
+            return {"code": "unavailable", "message": "process failed", "status": 503}
+        return {"foreground": {"name": "zsh"}}
+
+    def Frame(opcode, payload, final=True, mask=False):
+        size = len(payload)
+        head = bytes([(0x80 if final else 0) | opcode])
+        head += bytes([(0x80 if mask else 0) | size]) if size < 126 else bytes([126]) + struct.pack(">H", size) \
+            if size < 65536 else bytes([127]) + struct.pack(">Q", size)
+        return head + (b"\0\0\0\0" if mask else b"") + payload
+
+    def Serve(listener, state, handshake, greeting, respond, handler):
+        try:
+            connection, _ = listener.accept()
+        except OSError:
+            return
+        with connection:
+            request = b""
+            while b"\r\n\r\n" not in request:
+                request += connection.recv(4096)
+            key = re.search(rb"Sec-WebSocket-Key: (\S+)", request)[1].decode()
+            accept = base64.b64encode(hashlib.sha1((key + WEBSOCKET_GUID).encode()).digest()).decode()
+            connection.sendall(handshake.format(accept=accept).encode())
+            buffer = bytearray()
+            while True:
+                while len(buffer) < 2 or len(buffer) < 6 + (buffer[1] & 0x7f) + (2 if buffer[1] & 0x7f == 126 else 0):
+                    if state.get("attached") == "late":
+                        state["attached"] = True
+                    chunk = connection.recv(65536)
+                    if not chunk:
+                        return
+                    buffer += chunk
+                opcode, size, offset = buffer[0] & 0x0f, buffer[1] & 0x7f, 2
+                assert buffer[0] & 0x80 and buffer[1] & 0x80, "client frames are final and masked"
+                if size == 126:
+                    size, offset = struct.unpack(">H", buffer[2:4])[0], 4
+                    while len(buffer) < offset + 4 + size:
+                        buffer += connection.recv(65536)
+                mask, body = buffer[offset:offset + 4], buffer[offset + 4:offset + 4 + size]
+                payload = bytes(byte ^ mask[index % 4] for index, byte in enumerate(body))
+                del buffer[:offset + 4 + size]
+                state["pipelined"] = bool(buffer)
+                if opcode == 8:
+                    state["closed"] = payload
+                    return
+                if opcode == 10:
+                    state["pongs"] = state.get("pongs", 0) + 1
+                    continue
+                message = json.loads(payload)
+                if message["type"] == "hello":
+                    state["hello"] = message
+                    reply = greeting
+                else:
+                    result = handler(message["method"], message["payload"], state)
+                    reply = {"type": "response", "id": message["id"], "seq": 0,
+                             **({"error": result} if "code" in result else {"payload": result})}
+                data = respond(json.dumps(reply).encode(), message["type"] == "hello")
+                try:
+                    for start in range(0, len(data), state["drip"]):
+                        connection.sendall(data[start:start + state["drip"]])
+                except OSError:
+                    return
+
+    def Plain(body, isHello):
+        return Frame(1, body)
+
+    def Fragmented(body, isHello):
+        # The reply in two fragments with a ping between them, after an unrelated event once the welcome is out.
+        event = b"" if isHello else Frame(1, json.dumps({"type": "event", "payload": {"type": "session_event"}}).encode())
+        return event + Frame(1, body[:5], final=False) + Frame(9, b"hi") + Frame(0, body[5:])
+
+    def Broken(damage):
+        # Only the first reply is damaged and its body stays well formed, so the one rule it breaks is all that
+        # stands between the client and a complete snapshot.
+        replies = []
+
+        def Respond(body, isHello):
+            replies.append(body)
+            return damage(body) if len(replies) == 2 else Frame(1, body)
+        return Respond
+
+    def Long(body):
+        body += b" " * (MAX_CONTROL_MESSAGE + 1 - len(body))
+        return bytes([0x81, 127]) + struct.pack(">Q", len(body)) + body
+
+    def Largest(body):
+        # A message of exactly the limit with a ping between its two fragments: the ping does not count towards it.
+        body = body[:1] + b" " * (MAX_CONTROL_MESSAGE - len(body)) + body[1:]
+        return Frame(1, body[:-1], final=False) + Frame(9, b"hi") + Frame(0, body[-1:])
+
+    def Session(handshake=switching, greeting=welcome, respond=Plain, handler=Rex, drip=65536, budget=5):
+        state = {"methods": [], "drip": drip}
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory, \
+                socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+            listener.bind(directory + "/s")
+            listener.listen(1)
+            server = threading.Thread(target=Serve, args=(listener, state, handshake, greeting, respond, handler),
+                                      daemon=True)
+            server.start()
+            try:
+                with patch(f"{__name__}.CONTROL_SOCKET", directory + "/s"), \
+                        patch.dict(os.environ, {"REX_SERVER": "", "REX_BIN": ""}):
+                    yield state, time.monotonic() + budget
+            finally:
+                listener.close()
+                server.join(5)
+
+    Session = contextmanager(Session)
+
+    accepted = (
+        ("plain", {}),
+        ("fragments, ping, event, 7-byte reads", {"respond": Fragmented, "drip": 7}),
+        ("ping inside a message of exactly the limit", {"respond": Broken(Largest)}),
+        ("connection tokens on two lines", {"handshake": switching.replace(
+            "Connection: keep-alive, Upgrade", "Connection: keep-alive\r\nConnection: Upgrade")}),
+    )
+    for name, options in accepted:
+        with Session(**options) as (state, deadline):
+            session, = ControlSnapshot(deadline)["sessions"]
+        assert state["hello"]["api_revision"] == state["hello"]["api_min_revision"] == CONTROL_REVISION, name
+        assert state["closed"] == struct.pack(">H", 1000), (name, "client closes the connection")
+        assert state["methods"].index("session.attach") < state["methods"].index("session.list_blocks"), name
+        assert state["methods"].count("client.list") == 1 and bool(state.get("pongs")) == ("respond" in options), name
+        assert "agent" not in session and session["block"]["block_id"] == "root", name
+        for case, block, agent in zip(cases, session["blocks"], expected):
+            assert block["block"]["block_id"] == case and block.get("agent") == agent, (name, case)
+        assert all("error" not in block and block["size"]["columns"] == 46 and block["owner"]["name"] == "Rex"
+                   for block in session["blocks"]) and len(session["blocks"]) == len(cases), (name, "isolation")
+
+    def Vanished(method, payload, state):
+        if method == "session.attach":
+            state["methods"].append(method)
+            return {"code": "session_not_found", "message": "session not found", "status": 404}
+        return Rex(method, payload, state)
+
+    with Session(handler=Vanished) as (state, deadline):
+        session, = ControlSnapshot(deadline)["sessions"]
+    assert session["error"] == "session not found" and session["blocks"] == [], "attach failure is a session error"
+    assert "session.list_blocks" not in state["methods"], "no scoped request without a successful attach"
+
+    def Unlisted(method, payload, state):
+        return {"code": "unavailable", "message": "no", "status": 503} if method == "session.list" \
+            else Rex(method, payload, state)
+
+    refused = {
+        "wrong accept": {"handshake": switching.replace("{accept}", "AAAA")},
+        "extension": {"handshake": switching.replace("\r\n\r\n", "\r\nSec-WebSocket-Extensions: x\r\n\r\n")},
+        "not switching": {"handshake": switching.replace("101", "200")},
+        "not an upgrade": {"handshake": switching.replace("Upgrade: websocket", "Upgrade: h2c")},
+        "connection stays": {"handshake": switching.replace("keep-alive, Upgrade", "keep-alive")},
+        "other protocol": {"handshake": switching.replace(CONTROL_PROTOCOL, "rex.control.v2")},
+        "long header in one write": {"handshake": switching.replace(
+            "\r\n\r\n", "\r\nX-Padding: " + "x" * (MAX_CONTROL_HEADER + 1600) + "\r\n\r\n")},
+        "repeated accept": {"handshake": switching.replace(
+            "Sec-WebSocket-Accept: {accept}", "Sec-WebSocket-Accept: AAAA\r\nSec-WebSocket-Accept: {accept}")},
+        "repeated protocol": {"handshake": switching.replace(
+            "Sec-WebSocket-Protocol: ", "Sec-WebSocket-Protocol: other\r\nSec-WebSocket-Protocol: ")},
+        "revision": {"greeting": {**welcome, "api_revision": CONTROL_REVISION + 1}},
+        "revision as a float": {"greeting": {**welcome, "api_revision": float(CONTROL_REVISION)}},
+        "utf-16 welcome": {"respond": lambda body, isHello: Frame(1, body.decode().encode("utf-16") if isHello else body)},
+        "masked frame": {"respond": Broken(lambda body: bytes([0x81, 0x80 | len(body)]) + body)},
+        "reserved bit": {"respond": Broken(lambda body: bytes([0xc1, len(body)]) + body)},
+        "padded length": {"respond": Broken(lambda body: bytes([0x81, 126]) + struct.pack(">H", len(body)) + body)},
+        "oversize": {"respond": Broken(Long)},
+        "continuation first": {"respond": Broken(lambda body: Frame(0, body))},
+        "text inside a message": {"respond": Broken(lambda body: Frame(1, body[:5], final=False) + Frame(1, body[5:]))},
+        "binary": {"respond": Broken(lambda body: Frame(2, body))},
+        "reserved opcode": {"respond": Broken(lambda body: Frame(3, body))},
+        "fragmented ping": {"respond": Broken(lambda body: Frame(9, b"", final=False) + Frame(1, body))},
+        "close": {"respond": Broken(lambda body: Frame(8, struct.pack(">H", 1001)) + Frame(1, body))},
+        "not an object": {"respond": Broken(lambda body: Frame(1, b"[" + body + b"]"))},
+        "invalid utf-8": {"respond": Broken(lambda body: Frame(1, body.replace(b"fixture", b"fix\xffure")))},
+        "response without payload": {"respond": Broken(lambda body: Frame(1, body.replace(b'"payload"', b'"other"')))},
+        "silence": {"respond": Broken(lambda body: b""), "budget": 0.3},
+        "session.list fails": {"handler": Unlisted},
+    }
+    for name, options in refused.items():
+        with Session(**options) as (state, deadline):
+            try:
+                ControlSnapshot(deadline)
+            except ControlUnavailable:
+                pass
+            else:
+                raise AssertionError(("control accepted", name))
+
+    for variable in ("REX_SERVER", "REX_BIN"):
+        with Session() as (state, deadline), patch.dict(os.environ, {variable: "x"}):
+            try:
+                ControlSnapshot(deadline)
+            except ControlUnavailable:
+                assert "hello" not in state, (variable, "no connection when the CLI is told how to reach Rex")
+            else:
+                raise AssertionError(variable)
+
+    row = {"session_id": sessionId, "label": "fixture", "id": "fixture", "agent": {"app": "pi"},
+           "block": {"block_id": "root", "id": "root", "label": "shell"}}
+    with Session() as (state, deadline):
+        refreshed = Refresh("unused-rex", row)
+    assert refreshed["owner"]["name"] == "Rex" and refreshed["agent"] == {"app": "pi"}, "refresh over control"
+    assert state["methods"] == ["session.attach", TERMINAL + ".size", "client.list"]
+    with Session() as (state, deadline):
+        state["owner"] = None
+        assert Refresh("unused-rex", row)["owner"] is None
+    assert state["methods"] == ["session.attach", TERMINAL + ".size"], "no client lookup without an owner"
+    with Session() as (state, deadline):
+        state["owner"] = None
+        session, = ControlSnapshot(deadline)["sessions"]
+    assert "client.list" not in state["methods"] and all(block["owner"] is None for block in session["blocks"])
+
+    def Gone(method, payload, state):
+        return {"code": "not_found", "message": "block is gone", "status": 404} if method.endswith(".size") \
+            else Rex(method, payload, state)
+
+    with Session(handler=Gone) as (state, deadline), patch(f"{__name__}.TerminalSize") as cli:
+        try:
+            Refresh("unused-rex", row)
+        except ControlUnavailable:
+            raise AssertionError("a failed size request is not a transport failure") from None
+        except RexError as error:
+            assert str(error) == "block is gone" and not cli.called, "a failed size request is Rex's answer"
+        else:
+            raise AssertionError("refresh ignored a failed size request")
+
+    # Trouble with the connection or a size the row cannot be built from: the CLI answers, within the same deadline.
+    for name, options, size in (("revision", {"greeting": {**welcome, "api_revision": 1}}, None),
+                                ("empty size", {}, {}), ("owner is not a client id", {}, {"columns": 1, "rows": 1,
+                                                                                          "owner": ["x"]})):
+        with Session(**options) as (state, deadline), \
+                patch(f"{__name__}.TerminalSize", return_value={"columns": 80, "rows": 24, "owner": None}) as cli:
+            if size is not None:
+                state["size"] = size
+            before = time.monotonic()
+            assert Refresh("fixture-rex", row)["size"]["columns"] == 80 and cli.call_count == 1, ("refresh falls back", name)
+            assert before < cli.call_args.args[3] <= time.monotonic() + RPC_TIMEOUT, ("one refresh deadline", name)
+
+    with patch(f"{__name__}.ControlSnapshot", side_effect=ControlUnavailable("down")) as control, \
+            patch(f"{__name__}.ScriptSnapshot", return_value="script") as script, \
+            patch(f"{__name__}.SpawnSnapshot", return_value="spawn") as spawn:
+        assert Snapshot("fixture-rex") == "script" and control.call_count == 1 and not spawn.called
+        script.side_effect = RexError("no do")
+        assert Snapshot("fixture-rex") == "spawn", "control, then the script, then the CLI loader"
+
+    def Output(raw, page=None, damage=None):
+        # format and blob_read the way Rex 0.1.0-preview.25 answers: max_bytes counts JSON-encoded bytes, a read never
+        # ends inside a character, and each continuation byte before the first whole character comes back as U+FFFD.
+        def Slice(offset, limit):
+            chars, size = [], 0
+            while offset < len(raw) and 0x80 <= raw[offset] < 0xc0:
+                chars.append("\ufffd")
+                offset += 1
+            while offset < len(raw):
+                length = 1 if raw[offset] < 0xc0 else 2 if raw[offset] < 0xe0 else 3 if raw[offset] < 0xf0 else 4
+                char = raw[offset:offset + length].decode()
+                if size + len(json.dumps(char)) - 2 > limit:
+                    break
+                chars.append(char)
+                size += len(json.dumps(char)) - 2
+                offset += length
+            return "".join(chars), offset >= len(raw)
+
+        def Handler(method, payload, state):
+            args = payload.get("args") or {}
+            if method not in (f"{TERMINAL}.format", f"{TERMINAL}.blob_read"):
+                return Rex(method, payload, state)
+            state["methods"].append(method)
+            if state.get("attached") is not True:
+                return {"code": "conflict", "message": "stream is not attached", "status": 409}
+            if method.endswith(".format"):
+                content, whole = Slice(0, args["max_bytes"])
+                reply = {"content": content, "total": len(raw), **({} if whole else {"id": 7})}
+            else:
+                state.setdefault("offsets", []).append(args["offset"])
+                data, eof = Slice(args["offset"], min(args["max_bytes"], page or args["max_bytes"]))
+                reply = {"id": 7, "total": len(raw), "data": data, "eof": eof}
+            return damage(method, reply) if damage else reply
+        return Handler
+
+    target = {"session_id": sessionId, "block": {"block_id": "root", "id": "root"}, "size": None}
+    with Session(handler=Output(b"\x1b[0mone\r\n\x1b[0mtwo  \r\n\x1b[0m\r\n\x1b[0m\r\n")) as (state, deadline):
+        assert Preview(target, deadline) == ["\x1b[0mone", "\x1b[0mtwo  "], "short output, blank tail dropped"
+    assert state["methods"] == ["session.attach", f"{TERMINAL}.format"], "one reply holds a short output"
+
+    lines = [f"\x1b[0m{index:05d} " + "\u4e2d" * 40 for index in range(2100)]
+    medium = "\r\n".join(lines[:40]).encode() + b"\r\n"
+    with Session(handler=Output(medium, page=2048)) as (state, deadline):
+        assert Preview(target, deadline) == lines[:40], "output under PREVIEW_BYTES is read whole"
+    assert 0 < state["offsets"][0] <= 1024 and medium[:state["offsets"][0]].decode(), "read on from the content"
+    def Tail(raw):
+        with Session(handler=Output(raw, page=65536)) as (state, deadline):
+            return Preview(target, deadline), state["offsets"]
+
+    def Expected(raw, count):
+        # The last count lines the block holds, blank tail dropped.
+        whole = raw.decode().split("\r\n")
+        while whole and not SGR.sub("", whole[-1]).strip():
+            whole.pop()
+        return whole[-count:]
+
+    def Letters(count):
+        # Output whose tail starts on count ASCII letters, so they can be swapped for whole U+FFFD characters.
+        base = "\r\n".join(f"\x1b[0m{index:05d} " + "abcdefgh" * 15 for index in range(2100)).encode() + b"\r\n"
+        for extra in range(200):
+            raw = bytearray(base + b"y" * extra + b"\r\n")
+            start = len(raw) - PREVIEW_BYTES
+            if all(byte in b"abcdefgh" for byte in raw[start:start + count]):
+                return raw, start
+        raise AssertionError("no letters at the tail start")
+
+    for extra in range(1, 4):
+        raw = "\r\n".join(lines).encode() + b"\r\n" + b"x" * extra + b"\r\n\x1b[0m\r\n"
+        start = len(raw) - PREVIEW_BYTES
+        if 0x80 <= raw[start] < 0xc0:
+            break
+    assert 0x80 <= raw[start] < 0xc0, "the tail starts inside a character"
+    aligned = next(offset for offset in range(start, start + 4) if not 0x80 <= raw[offset] < 0xc0)
+    tail, offsets = Tail(raw)
+    assert offsets[:aligned - start + 2] == [*range(start, aligned + 1), aligned], ("probe to the boundary", offsets[:6])
+    assert len(offsets) > aligned - start + 3 and len(tail) > 1000 and tail == Expected(raw, len(tail)), \
+        "pages after a mid-character start stay aligned"
+    raw, start = Letters(3)
+    raw[start:start + 3] = "\ufffd".encode()
+    tail, offsets = Tail(bytes(raw))
+    assert offsets[:5] == [start, start + 1, start + 2, start + 3, start + 3], ("a real U+FFFD is skipped whole", offsets[:5])
+    assert len(tail) > 1000 and tail == Expected(bytes(raw), len(tail)), "a real U+FFFD at the start reads nothing twice"
+    raw, start = Letters(9)
+    raw[start:start + 9] = ("\ufffd" * 3).encode()
+    with Session(handler=Output(bytes(raw))) as (state, deadline):
+        body = PreviewBody(target)
+    assert body == {"message": "no preview: no character boundary near the end of the output", "style": DIM}, body
+    assert state["offsets"] == list(range(start, start + 8)), "eight probes, then no guess"
+
+    def Damaged(change):
+        return lambda method, reply: (change(method, reply), reply)[1]
+
+    reply, page, total = ("unexpected terminal format reply", "unexpected terminal blob page",
+                          "terminal blob does not match its total")
+    malformed = {
+        "content is not text": (reply, lambda method, reply: method.endswith(".format") and reply.update(content=5)),
+        "id without total": (reply, lambda method, reply: method.endswith(".format") and reply.pop("total", None)),
+        "page of another result": (page, lambda method, reply: method.endswith(".blob_read") and reply.update(id=8)),
+        "page data is not text": (page, lambda method, reply: method.endswith(".blob_read") and reply.update(data=1)),
+        "eof is not a boolean": (page, lambda method, reply: method.endswith(".blob_read") and reply.update(eof=1)),
+        "page that does not advance": (page, lambda method, reply: method.endswith(".blob_read")
+                                       and reply.update(data="", eof=False)),
+        "page past the end": (total, lambda method, reply: method.endswith(".blob_read")
+                              and reply.update(data=reply["data"] * 3)),
+        "eof before the total": (total, lambda method, reply: method.endswith(".blob_read")
+                                 and reply.update(eof=True)),
+        "page of another length": (page, lambda method, reply: method.endswith(".blob_read")
+                                   and reply.update(total=reply["total"] + 1)),
+    }
+    for name, (message, change) in malformed.items():
+        with Session(handler=Output(medium, page=2048, damage=Damaged(change))) as (state, deadline):
+            assert PreviewBody(target) == {"message": "no preview: " + message, "style": DIM}, name
+    wrong = Damaged(lambda method, reply: reply.update(total=reply["total"] + 5))
+    with Session(handler=Output(b"\x1b[0mone\r\n", damage=wrong)) as (state, deadline):
+        assert PreviewBody(target) == {"message": "no preview: " + reply, "style": DIM}, "a whole reply of another length"
+    with Session(handler=Output(medium, page=64)) as (state, deadline):
+        assert PreviewBody(target) == {"message": "no preview: terminal blob has too many pages", "style": DIM}
+    assert len(state["offsets"]) == PREVIEW_PAGES, "the page cap stops tiny pages"
+    for method in ("session.attach", f"{TERMINAL}.format", f"{TERMINAL}.blob_read"):
+        def Refused(name, payload, state, method=method):
+            if name == method:
+                state["methods"].append(name)
+                return {"code": "not_found", "message": f"{name} failed", "status": 404}
+            return Output(medium)(name, payload, state)
+        with Session(handler=Refused) as (state, deadline):
+            assert PreviewBody(target) == {"message": f"{method} failed", "style": RED}, method
+    with Session(handler=Output(medium)) as (state, deadline), patch.dict(os.environ, {"REX_BIN": "/bin/rex"}):
+        body = PreviewBody(target)
+    assert body == {"message": "no preview: REX_SERVER or REX_BIN selects how Rex is reached", "style": DIM}
+    assert "hello" not in state, "no control connection when the CLI is told how to reach Rex"
+
+
+def CheckPreview():
+    import fcntl
+    import io
+    import pty
+    import threading
+    from unittest.mock import patch
+
+    # kitty 0.51.1 encodes ctrl+/ as CSI 47;5u under keyboard protocol flag 1 (69 and 133 add Caps and Num Lock),
+    # and as 0x1f without it.
+    for key in (b"\x1b[47;5u", b"\x1b[47;69u", b"\x1b[47;133u", b"\x1f"):
+        assert Action(key) == "preview", key
+    assert PreviewLine("ab\u4e2d", 3) == "ab\x1b[0m", "a wide character that would cross the edge ends the line"
+    assert PreviewLine("\u0301x\u0301", 5) == "x\u0301\x1b[0m", "no zero-width mark before the first character"
+    assert PreviewLine("\x1b[1;38:2::1:2:3mz\x1b[2J", 5) == "\x1b[1;38:2::1:2:3mz\x1b[0m", "SGR kept, other CSI dropped"
+    assert PreviewLine("a\x1b[5Gb\x1b[31", 9) == "ab[31\x1b[0m", "a cursor move from the block and a cut CSI dropped"
+
+    def Cells(frame, width):
+        # What a frame paints, column by column. Only SGR and cursor-to-column sequences may appear in it.
+        screen = []
+        for line in frame.split("\r\n"):
+            cells, column = {}, 1
+            for token in re.findall(r"\x1b\[[0-9;:]*[mG]|\x1b|.", line, re.S):
+                if token[0] == "\x1b":
+                    assert len(token) > 2, ("escape outside SGR and CHA", line)
+                    if token[-1] == "G":
+                        column = int(token[2:-1])
+                    continue
+                assert unicodedata.category(token) not in ("Cc", "Cf", "Cs", "Zl", "Zp"), (token, line)
+                if CharCells(token):
+                    assert column + CharCells(token) - 1 <= width, ("past the right edge", line)
+                    cells[column] = token
+                    if CharCells(token) == 2:
+                        cells[column + 1] = ""
+                    column += CharCells(token)
+            screen.append(cells)
+        return screen
+
+    def Text(cells, first, last):
+        return "".join(cells.get(column, " ") for column in range(first, last + 1))
+
+    rows = [{"session_id": "s", "id": "s0000", "label": "work", "block": {"id": f"b{index}", "block_id": f"b{index}"},
+             "agent": {"app": "claude-code", "state": "working"}, "size": {"columns": 120, "rows": 40}}
+            for index in range(6)]
+    hostile = ["\x1b[0m\x1b[31mred\x1b[0m plain", "\x1b[2Jclear", "\x1b]52;c;aGk=\x07osc",
+               "\x1bP@kitty-cmd{\"cmd\":\"close-window\"}\x1b\\dcs", "\x9b2Jc1", "bell\x07", "\ud800surrogate",
+               "line\u2028sep", "\x1b[>4;2mprivate", "\u0301lead", "wide \u4e2d\u6587 \U0001f44d\U0001f3fd end",
+               "cut \x1b[31"]
+    bodies = ({"lines": hostile}, {"lines": [f"line {index}" for index in range(50)]}, {"lines": ["only"]},
+              {"lines": []}, {"message": "refused \x1b]0;x\x07", "style": RED}, None)
+    for size in ((100, 20), (160, 40), (61, 8), (60, 8), (100, 2), (24, 10)):
+        for body in bodies:
+            preview = PreviewFor(rows[0], body)
+            frame = Render(rows, 0, size, "", preview)
+            layout = PreviewLayout(rows, size)
+            if layout is None:
+                assert frame == Render(rows, 0, size, ""), (size, "no room for a preview: the plain picker")
+                continue
+            assert layout == max(CellWidth(FOOTER) + 6, min(ListWidth(rows), size[0] // 2)), size
+            screen = Cells(frame, size[0])
+            height = size[1]
+            assert len(screen) == height, size
+            assert [line.get(layout + 2) for line in screen] == ["\u256d"] + ["\u2502"] * (height - 2) + ["\u2570"]
+            assert [line.get(size[0]) for line in screen] == ["\u256e"] + ["\u2502"] * (height - 2) + ["\u256f"]
+            assert all(layout + 1 not in line for line in screen) and screen[0].get(layout) == "\u256e", size
+            footer = Text(screen[min(len(rows) + 1, height - 1)], 1, layout)
+            assert "ctrl+/  q" in footer and footer.endswith("\u256f"), (size, footer)
+            title = "claude-code  b0  120x40"[:size[0] - layout - 7].rstrip()
+            assert Text(screen[0], layout + 2, size[0]).startswith(f"\u256d\u2500 {title} \u2500"), size
+            inside = [Text(line, layout + 3, size[0] - 1).rstrip() for line in screen[1:-1]]
+            if body is None:
+                assert inside[0] == "\u2026", "not fetched yet"
+            elif "message" in body:
+                assert inside[0] == "refused ?]0;x?", inside[0]
+            elif body["lines"] == ["only"]:
+                assert inside == ["only"] + [""] * (height - 3), "short output starts at the top"
+            elif not body["lines"]:
+                assert inside[0] == "empty"
+            elif body["lines"][0] == "line 0":
+                assert inside == [f"line {index}" for index in range(52 - height, 50)], "the last lines"
+            else:
+                assert "\ud800" not in frame and (height - 2 < len(hostile) or "\x1b[31mred" in frame), size
+    assert PreviewFor({"session_id": "s", "error": "view failed"}, None)["message"] == "view failed"
+    wide = Cells(Render(rows, 0, (100, 20), "", {"title": "\u5de5\u5177  b0", "lines": []}), 100)
+    assert Text(wide[0], PreviewLayout(rows, (100, 20)) + 2, 100).startswith("\u256d\u2500 \u5de5\u5177  b0 \u2500"), \
+        "a wide title keeps its cells"
+
+    # The pick loop over a real pty. Each key goes in only once the picker blocks reading the next one, so every check
+    # it makes for the previous key has already happened.
+    picked = [{"session_id": "s", "id": "s0000", "label": "work", "block": {"id": f"b{index}", "block_id": f"b{index}"},
+               "agent": {"app": "pi", "state": "idle"}, "size": {"columns": 80, "rows": 24}} for index in range(3)]
+
+    def Drive(columns, keys, refresh=lambda rex, row, deadline=None: row, during=b"", listings=None, kitty="7"):
+        listings = list(listings or [picked])
+
+        def Listing(snapshot):
+            return [dict(row) for row in (listings.pop(0) if len(listings) > 1 else listings[0])]
+
+        master, slave = pty.openpty()
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
+        fetched, reading, result, painted = [], threading.Semaphore(0), [], io.StringIO()
+        realReadKey = ReadKey
+
+        def Body(row):
+            fetched.append(row["block"]["block_id"])
+            if during and len(fetched) == 1:
+                os.write(master, during)
+            return {"lines": [f"shows {row['block']['block_id']}"]}
+
+        def Reading(fd):
+            reading.release()
+            return realReadKey(fd)
+
+        try:
+            with patch(f"{__name__}.RexBinary", return_value="rex"), patch(f"{__name__}.Snapshot"), \
+                    patch(f"{__name__}.Rows", side_effect=Listing), patch.dict(os.environ), \
+                    patch(f"{__name__}.PreviewBody", side_effect=Body), \
+                    patch(f"{__name__}.ReadKey", side_effect=Reading), \
+                    patch(f"{__name__}.Refresh", side_effect=refresh), patch.object(time, "sleep"):
+                os.environ.pop("KITTY_WINDOW_ID", None)
+                if kitty:
+                    os.environ["KITTY_WINDOW_ID"] = kitty
+                thread = threading.Thread(target=lambda: result.append(Pick(slave, painted)), daemon=True)
+                thread.start()
+                for key in keys:
+                    assert reading.acquire(timeout=5), "the picker reads keys"
+                    os.write(master, key)
+                thread.join(5)
+                assert not thread.is_alive() and len(result) == 1, "the picker returned"
+        finally:
+            os.close(master)
+            os.close(slave)
+        return fetched, result[0], painted.getvalue()
+
+    fetched, result, painted = Drive(100, [b"j", b"k", b"q"])
+    assert fetched == ["b0", "b1"] and result is None, ("on at 100 columns, once per block", fetched)
+    frames = painted.split("\x1b[2J")
+    assert "shows b1" in frames[-2] and "shows b0" in frames[-1], "the preview follows the cursor, from the cache"
+    assert Drive(99, [b"j", b"q"])[0] == [], "off below 100 columns"
+    assert Drive(99, [b"\x1b[47;5u", b"q"])[0] == ["b0"], "ctrl+/ shows it"
+    assert Drive(100, [b"\x1f", b"j", b"q"])[0] == ["b0"], "ctrl+/ hides it"
+    assert Drive(50, [b"\x1b[47;5u", b"q"])[0] == [], "no fetch for a preview that does not fit"
+    # One read brings three keys: the generator holds two of them, where select() cannot see them.
+    fetched, result, painted = Drive(100, [b"jj\r"])
+    assert fetched == ["b0"] and result[0][0]["block"]["block_id"] == "b2" and result[1] == "attach", \
+        ("queued keys first, no fetch on the way", fetched)
+    assert "\x1b[?7l" in painted and painted.rindex("\x1b[?7h") > painted.rindex("\x1b[?7l"), "autowrap off, then on"
+    fetched, result, painted = Drive(100, [], during=b"q")
+    assert fetched == ["b0"] and result is None, "a key that arrives during a fetch is read after it"
+    phone = {"client_id": "client:phone", "name": "Rex", "label": "iPhone"}
+    owned = lambda rex, row, deadline=None: {**row, "owner": phone if row["block"]["block_id"] == "b1" else None}
+    for keys, shown in (([b"2"], None), ([b"j", b"k", b"2"], "pi  b1  80x24")):
+        fetched, result, painted = Drive(100, keys, refresh=owned)
+        warning = painted.split("\x1b[2J")[-1]
+        assert "warning: work b1 owned by Rex iPhone" in warning and result[0][0]["owner"] == phone, keys
+        assert "pi  b0" not in warning and (shown in warning if shown else "pi  b1" not in warning), \
+            ("a row picked by its key shows its own cached preview or none", keys)
+
+
+    # Multi-select. kitty 0.51.1 sends Space as " " in both modes and shift+Enter as CSI 13;2u under flag 1
+    # (66 and 130 add Caps and Num Lock); without the protocol shift+Enter is a plain Enter.
+    for key, action in ((b" ", "check"), (b"\x1b[13;2u", "open-here"), (b"\x1b[13;66u", "open-here"),
+                        (b"\x1b[13;130u", "open-here")):
+        assert Action(key) == action, key
+
+    def Ids(result):
+        return [row["block"]["block_id"] for row in result[0]], result[1]
+
+    fetched, result, painted = Drive(99, [b" ", b"j", b"j", b" ", b"\r"])
+    assert Ids(result) == (["b0", "b2"], "tabs"), ("enter opens checked rows in picker order", result)
+    frame = painted.split("\x1b[2J")[-1]
+    assert "2 selected  enter tabs  shift+enter here" in frame, "the selection on the status line"
+    hint = re.sub(r"\x1b\[[0-9;:]*m", "", Drive(100, [b" ", b"j", b" ", b"q"])[2].split("\x1b[2J")[-1])
+    assert "2 selected  enter tabs  shift+enter here" in hint and "\u256d\u2500 pi" in hint, \
+        "the whole hint fits the list box beside a preview"
+    assert frame.count("\u2713") == 2 and "\x1b[32m\u2713" in frame, "a green check after each checked row key"
+    assert Ids(Drive(99, [b"j", b" ", b"k", b" ", b"\x1b[13;2u"])[1]) == (["b0", "b1"], "here"), "shift+enter: this tab"
+    assert Ids(Drive(99, [b" ", b" ", b"\r"])[1]) == (["b0"], "attach"), "unchecked again: enter attaches the row"
+    assert Ids(Drive(99, [b"j", b"\x1b[13;2u"])[1]) == (["b1"], "attach"), "nothing checked: shift+enter attaches"
+    assert Ids(Drive(99, [b" ", b"j", b" ", b"3"])[1]) == (["b2"], "attach"), "a row key attaches its row alone"
+    fetched, result, painted = Drive(99, [b" ", b"\r"], kitty="")
+    assert Ids(result) == (["b0"], "attach") and "opening several blocks needs kitty" in painted, "no batch outside kitty"
+    blockless = picked + [{"session_id": "s2", "id": "s2000", "label": "gone", "error": "view failed"}]
+    fetched, result, painted = Drive(99, [b"k", b" ", b"q"], listings=[blockless])
+    assert result is None and "cannot select gone -: view failed" in painted, "a row without a block is not checked"
+
+    def Gone(rex, row, deadline=None):
+        if row["block"]["block_id"] == "b1":
+            raise RexError("block is gone")
+        return row
+
+    fetched, result, painted = Drive(99, [b" ", b"j", b" ", b"\r"], refresh=Gone)
+    assert Ids(result) == (["b0"], "tabs") and result[2] == ["work b1: block is gone"], \
+        ("the rows that refresh open, the others are reported", result)
+    fetched, result, painted = Drive(99, [b"j", b" ", b"\r", b"q"], refresh=Gone)
+    assert result is None and "cannot open work b1: block is gone" in painted, "with no row left the picker stays"
+    fetched, result, painted = Drive(99, [b" ", b"j", b" ", b"\r"], refresh=owned)
+    assert Ids(result) == (["b0", "b1"], "tabs") and result[0][1]["owner"] == phone, "batch rows come refreshed"
+    assert "warning: work b1 owned by Rex iPhone" in painted.split("\x1b[2J")[-1], "one owner warning for the batch"
+    everyone = lambda rex, row, deadline=None: {**row, "owner": phone}
+    fetched, result, painted = Drive(99, [b" ", b"j", b" ", b"\r"], refresh=everyone)
+    assert "warning: 2 blocks are held by other clients" in painted.split("\x1b[2J")[-1], "owners summed up"
+    refreshes = []
+
+    def FailOnce(rex, row, deadline=None):
+        refreshes.append(row["block"]["block_id"])
+        if len(refreshes) == 1:
+            raise RexError("busy")
+        return row
+
+    fetched, result, painted = Drive(99, [b"j", b" ", b"3", b"\r"], refresh=FailOnce, listings=[picked, [picked[0], picked[2]]])
+    assert Ids(result) == (["b2"], "attach") and refreshes == ["b2", "b2"], ("a dropped block leaves the selection", result)
+
+
 def CheckChrome():
     import re
 
@@ -900,7 +1979,7 @@ def CheckChrome():
                         showStatus = bool(status and height >= 4)
                         assert len(plain) <= height and all(CellWidth(line) <= width for line in plain), case
                         assert plain[0].startswith("\u256d\u2500 rex") and plain[0].endswith("\u256e"), case
-                        assert plain[-1].startswith("\u2570\u2500 enter") and plain[-1].endswith("\u256f"), case
+                        assert plain[-1].startswith("\u2570\u2500 space") and plain[-1].endswith("\u256f"), case
                         assert any("warning" in line for line in plain) == showStatus, case
                         assert all(line.startswith("\u2502") and line.endswith("\u2502") for line in plain[1:-1]), case
                         cursorLine, = [line for line in styled if "\x1b[7m" in line]
@@ -1151,7 +2230,9 @@ def SelfCheck():
     warning = Render([owned], 0, (100, 5), "warning: " + WarningLine(owned)).split("\r\n")[-2]
     assert "46x33" in warning
     CheckAgentSnapshot()
+    CheckControl()
     CheckChrome()
+    CheckPreview()
     print("rex_list self-check ok")
 
 

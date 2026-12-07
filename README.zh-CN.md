@@ -6,36 +6,64 @@ kitty-rex-client 让 kitty 作为客户端使用本机的 Rex server，可以和
 
 在 kitty 里按快捷键，当前 tab 弹出 picker，列出各个会话的 terminal block。选中一个 block 后，kitty 新开一个窗口接入它。
 
+![打开 picker，右侧预览光标所在的会话，接入正在工作的 Claude Code 会话，再打开 picker 切换到 Codex 会话](assets/picker_demo.gif)
+
+## 安装
+
+需要 kitty、Rex，以及给接入 relay 用的 Python 3.11 或更新版本。
+
+1. 在仓库目录里建虚拟环境，装上 relay 的依赖：
+
+   ```sh
+   cd /path/to/kitty-rex-client
+   python3 -m venv .venv
+   .venv/bin/pip install -r requirements.txt
+   ```
+
+   kitten 也会找 `${XDG_DATA_HOME:-~/.local/share}/kitty-rex-client/venv` 下的虚拟环境，或者用 `REX_KITTEN_PYTHON` 指定的解释器。
+
+2. 在 `kitty.conf` 里加上：
+
+   ```conf
+   allow_remote_control yes
+   listen_on unix:/tmp/kitty
+   map cmd+shift+r kitten /path/to/kitty-rex-client/kittens/rex.py
+   ```
+
+   picker 靠远程控制打开和切换接入窗口。`listen_on` 可以不设；设了之后，picker 直接通过 kitty 的 socket 开窗口，速度更快，`allow_remote_control socket-only` 也能用。想用相对 kitty 配置目录的路径做映射，就把 `kittens` 目录软链过去，再映射 `kitten rex/rex.py`：
+
+   ```sh
+   ln -s /path/to/kitty-rex-client/kittens ~/.config/kitty/rex
+   ```
+
+3. 重启 kitty。重新加载配置不会让 `listen_on` 生效。
+
 ## 使用
-
-![打开 picker 接入正在工作的 Claude Code 会话，再打开 picker 切换到 Codex 会话](assets/picker_demo.gif)
-
-把 `kittens/rex.py` 绑定到 kitty 快捷键：
-
-```conf
-map cmd+shift+r kitten /path/to/kitty-rex-client/kittens/rex.py
-```
 
 按 `cmd+shift+r` 打开 picker，再按一次关闭。picker 按会话分组，每行是一个 terminal block。
 
 | 列 | 含义 |
 |---|---|
-| 选择键 | `1`–`9`，之后是 `A`–`Z` |
 | `●` | 这一行的 block 是所在 Rex 窗口的焦点 block |
-| 会话名 | 显示在每组第一行，组内其余行显示 `│` |
-| block ID | block 的短 ID |
 | 状态和程序名 | agent 上报给 Rex 的状态和程序名；没有上报时显示前台进程名，不带状态符号 |
 | 备注 | 其他客户端持有 block 时显示持有者，读取失败时显示错误 |
 
-状态符号：`▸` working，`!` blocked，`○` idle，`·` done，`x` error。Rex 返回其他状态时按 idle 显示。
+状态符号：`▸` working，`!` blocked，`○` idle，`·` done，`x` error。
 
 | 按键 | 动作 |
 |---|---|
-| `enter` | 接入光标所在行 |
+| `enter` | 接入光标所在行；有勾选时打开所有勾选的 block，每个会话一个新 tab |
+| `shift+enter` | 有勾选时打开所有勾选的 block，都放在当前 tab |
+| `space` | 勾选或取消光标所在行 |
 | `j`、`k`、方向键、`ctrl+n`、`ctrl+p` | 移动光标 |
 | `1`–`9`、`A`–`Z` | 直接接入对应行 |
+| `ctrl+/` | 显示或收起预览 |
 | `q`、`esc`、`ctrl+c` | 关闭 picker |
 
-接入时，kitty 在当前 tab 新开窗口，标题是 `rex <会话名> <block ID>`，picker 随即关闭。这个 block 已经有 kitty 窗口时，kitty 切到那个窗口。
+窗口不少于 100 列时，picker 右侧显示光标所在 block 的最后一屏，保留颜色，其他控制序列都会去掉。一次 picker 里每个 block 只读取一次，就在光标第一次停在这一行的时候。设置了 `REX_SERVER` 或 `REX_BIN` 时没有预览；窗口窄到放不下两个框时，预览也不显示。
+
+按 `enter` 打开勾选的 block 时，新 tab 的标题是 `rex <会话名>`，同一会话的 block 在这个 tab 里分屏。已经有 kitty 窗口的 block 不会重复接入；勾选的全都已经打开时，kitty 切到第一个。某个 block 打不开时，其余照常打开，最后在 picker 里列出失败的。
+
+接入时，kitty 在当前 tab 新开窗口，标题是 `rex <会话名> <block ID>`，picker 随即关闭。这个 block 已经有 kitty 窗口时，kitty 切到那个窗口。接入失败时，新窗口显示错误信息，按任意键后关闭。
 
 其他客户端持有 block 时，例如手机上的 Rex app，picker 先在状态行提示一秒。接入后，kitty 按持有者的尺寸显示。
