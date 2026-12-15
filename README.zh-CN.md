@@ -12,7 +12,7 @@ kitty-rex-client 让 kitty 作为客户端使用本机的 Rex server，可以和
 
 需要 kitty、Rex，以及给接入 relay 用的 Python 3.11 或更新版本。
 
-1. 在仓库目录里建虚拟环境，装上 relay 的依赖：
+1. 在仓库目录里建虚拟环境，装上 relay 的依赖。这里的 `python3` 必须是 3.11 或更新版本：
 
    ```sh
    cd /path/to/kitty-rex-client
@@ -25,12 +25,12 @@ kitty-rex-client 让 kitty 作为客户端使用本机的 Rex server，可以和
 2. 在 `kitty.conf` 里加上：
 
    ```conf
-   allow_remote_control yes
+   allow_remote_control socket-only
    listen_on unix:/tmp/kitty
    map cmd+shift+r kitten /path/to/kitty-rex-client/kittens/rex.py
    ```
 
-   picker 靠远程控制打开和切换接入窗口。`listen_on` 可以不设；设了之后，picker 直接通过 kitty 的 socket 开窗口，速度更快，`allow_remote_control socket-only` 也能用。想用相对 kitty 配置目录的路径做映射，就把 `kittens` 目录软链过去，再映射 `kitten rex/rex.py`：
+   picker 通过 kitty 的远程控制 socket 打开和切换接入窗口。`socket-only` 只接受这个 socket 上的请求，kitty 窗口里显示的文字，包括接入窗口里 Rex block 的输出，都控制不了 kitty。不设 `listen_on` 时，picker 会慢一些，而且需要 `allow_remote_control yes`，这样任何窗口输出里出现的远程控制请求，kitty 也会执行。想用相对 kitty 配置目录的路径做映射，就把 `kittens` 目录软链过去，再映射 `kitten rex/rex.py`：
 
    ```sh
    ln -s /path/to/kitty-rex-client/kittens ~/.config/kitty/rex

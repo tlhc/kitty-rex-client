@@ -12,7 +12,7 @@ Press a shortcut in kitty and a picker opens in the current tab, listing the ter
 
 You need kitty, Rex, and Python 3.11 or newer for the attach relay.
 
-1. Create a virtual environment in the clone and install the relay's dependency:
+1. Create a virtual environment in the clone and install the relay's dependency. `python3` must be 3.11 or newer:
 
    ```sh
    cd /path/to/kitty-rex-client
@@ -25,12 +25,12 @@ You need kitty, Rex, and Python 3.11 or newer for the attach relay.
 2. Add these lines to `kitty.conf`:
 
    ```conf
-   allow_remote_control yes
+   allow_remote_control socket-only
    listen_on unix:/tmp/kitty
    map cmd+shift+r kitten /path/to/kitty-rex-client/kittens/rex.py
    ```
 
-   The picker opens and focuses attach windows through remote control. `listen_on` is optional; with it, the picker uses kitty's socket directly, which is faster and also works with `allow_remote_control socket-only`. To map the kitten by a path relative to kitty's config directory, link the `kittens` directory there and map `kitten rex/rex.py`:
+   The picker opens and focuses attach windows through kitty's remote-control socket. `socket-only` accepts requests only on that socket, so text printed in a kitty window, including Rex block output in attach windows, cannot control kitty. Without `listen_on`, the picker is slower and needs `allow_remote_control yes`, which also accepts these requests from any window's output. To map the kitten by a path relative to kitty's config directory, link the `kittens` directory there and map `kitten rex/rex.py`:
 
    ```sh
    ln -s /path/to/kitty-rex-client/kittens ~/.config/kitty/rex

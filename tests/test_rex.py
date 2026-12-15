@@ -11,7 +11,7 @@ import threading
 import time
 from types import ModuleType, SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import rex
 import rex_list
@@ -561,11 +561,18 @@ class BatchOpenTest(unittest.TestCase):
         with patch.object(rex_list, "Pick", return_value=(self.rows, "here", ["work b9: block is gone"])), \
                 patch.object(rex, "StartRelayCheck", side_effect=SystemExit), \
                 patch.object(rex, "OpenRows", return_value=["bad\x1b]52;c;x\x07 b1: refused"]), \
+                patch.object(rex, "WindowCommand", return_value=None) as windowCommand, \
                 patch.object(rex_list, "Pause") as pause:
+            order = Mock()
+            order.attach_mock(windowCommand, "window")
+            order.attach_mock(pause, "pause")
             with self.assertRaises(SystemExit):
                 rex.main([str(KITTEN), "list"])
             self.assertEqual(pause.call_args.args[0],
                              "rex: could not open every block:\r\nwork b9: block is gone\r\nbad?]52;c;x? b1: refused")
+            self.assertEqual([entry[0] for entry in order.mock_calls], ["window", "pause"])
+            self.assertEqual(windowCommand.call_args.args, ("focus-window", {"match": "id:7"}),
+                             "the picker takes focus back before it waits for the key")
 
 
 if __name__ == "__main__":

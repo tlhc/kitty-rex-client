@@ -378,6 +378,9 @@ def main(args, python=None):
                 rex_list.Pause(f"rex: could not open the attach window: {error}")
                 raise SystemExit(PICKER_REPORTED)
         elif errors := failed + OpenRows(kitten, rows, mode, relay):
+            # The new windows took focus. Without it back, the key that dismisses this would reach a relay window and
+            # the Rex terminal behind it.
+            WindowCommand("focus-window", {"match": f"id:{os.environ['KITTY_WINDOW_ID']}"})
             rex_list.Pause("rex: could not open every block:\r\n" + "\r\n".join(rex_list.Plain(line) for line in errors))
             raise SystemExit(PICKER_REPORTED)
     finally:

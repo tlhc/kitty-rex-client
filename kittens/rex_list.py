@@ -46,9 +46,12 @@ PREVIEW_BYTES = 262144
 PREVIEW_PAGES = 16
 BLOB_PAGE_BYTES = 262144
 # Block output is written into a kitty window that has remote control on, so only SGR survives: any other escape
-# sequence, such as DCS @kitty-cmd, would be acted on by kitty.
-PREVIEW_TOKEN = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|.", re.S)
+# sequence, such as DCS @kitty-cmd, would be acted on by kitty. String sequences (OSC, DCS, APC, PM, SOS) are taken
+# whole, up to BEL, ST or the end of the line, so their bodies are not drawn as text.
+PREVIEW_TOKEN = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b[\]P_^X][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b[ -/]*[0-~]|.", re.S)
 SGR = re.compile(r"\x1b\[[0-9;:]*m")
+# Rex's vt format writes skipped cells as cursor-forward, and erased cells as ECH followed by cursor-forward.
+CURSOR_FORWARD = re.compile(r"\x1b\[([0-9]*)C")
 RPC_TIMEOUT = 10
 # The picker first asks the local Rex server directly over its control WebSocket, the socket and API revision the
 # relay uses. Each loader gets a slice of RPC_TIMEOUT; when one fails the next takes over: the `rex do` script, then
@@ -913,6 +916,11 @@ def PreviewLine(text, width):
         if len(token) > 1:
             if SGR.fullmatch(token):
                 kept.append(token)
+            elif forward := CURSOR_FORWARD.fullmatch(token):
+                # Four digits already pass any line's width, and int() refuses very long digit strings.
+                cells = min(int(forward[1].lstrip("0")[:4] or 1), width - used)
+                kept.append(" " * cells)
+                used += cells
             continue
         if unicodedata.category(token) in ("Cc", "Cf", "Cs", "Zl", "Zp") or token in "\ufe0e\ufe0f":
             continue
@@ -1754,7 +1762,15 @@ def CheckPreview():
     assert PreviewLine("ab\u4e2d", 3) == "ab\x1b[0m", "a wide character that would cross the edge ends the line"
     assert PreviewLine("\u0301x\u0301", 5) == "x\u0301\x1b[0m", "no zero-width mark before the first character"
     assert PreviewLine("\x1b[1;38:2::1:2:3mz\x1b[2J", 5) == "\x1b[1;38:2::1:2:3mz\x1b[0m", "SGR kept, other CSI dropped"
-    assert PreviewLine("a\x1b[5Gb\x1b[31", 9) == "ab[31\x1b[0m", "a cursor move from the block and a cut CSI dropped"
+    assert PreviewLine("a\x1b[5Gb\x1b[31", 9) == "ab31\x1b[0m", "a cursor move from the block and a cut CSI dropped"
+    assert PreviewLine("a\x1b[5Cb\x1b[C\x1b[0Cc", 20) == "a     b  c\x1b[0m", "cursor-forward gaps become spaces"
+    assert PreviewLine("ab\x1b[99999C", 6) == "ab    \x1b[0m", "a gap stops at the edge"
+    assert PreviewLine("x\x1b[" + "9" * 5000 + "C", 4) == "x   \x1b[0m", "a count too long for int() fills the line"
+    assert PreviewLine("z\x1b[48;5;2m\x1b[2X\x1b[2Cy", 9) == "z\x1b[48;5;2m  y\x1b[0m", "erased cells keep their color"
+    assert PreviewLine("To \x1b]8;id=7;https://e.com/a\x1b\\link\x1b]8;;\x1b\\ \x1b]0;t\x07end\x1b]8;;cut", 20) == \
+        "To link end\x1b[0m", "OSC dropped whole up to ST, BEL or the end of the line"
+    assert PreviewLine("\x1bP@kitty-cmd{\"cmd\":\"close-window\"}\x1b\\dcs", 9) == "dcs\x1b[0m", "DCS dropped whole"
+    assert PreviewLine("\x1b(Bplain\x1b7", 9) == "plain\x1b[0m", "two-byte escapes dropped whole"
 
     def Cells(frame, width):
         # What a frame paints, column by column. Only SGR and cursor-to-column sequences may appear in it.
