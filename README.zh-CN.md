@@ -57,6 +57,7 @@ kitty-rex-client 让 kitty 作为客户端使用本机的 Rex server，可以和
 | `space` | 勾选或取消光标所在行 |
 | `j`、`k`、方向键、`ctrl+n`、`ctrl+p` | 移动光标 |
 | `1`–`9`、`A`–`Z` | 直接接入对应行 |
+| `n` | 新建 terminal 并接入，工作目录取当前 kitty 窗口的目录。接着按一个键选位置：`r` 在光标所在 block 右侧分 pane，`b` 在它下方分 pane，`w` 在该会话新建 Rex 窗口，`s` 新建会话；按其他键取消。没有会话时 `n` 直接新建会话 |
 | `ctrl+/` | 显示或收起预览 |
 | `q`、`esc`、`ctrl+c` | 关闭 picker |
 

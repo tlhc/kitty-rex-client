@@ -25,7 +25,8 @@ TERMINAL = "com.superlogical.terminal"
 DEFAULT_REX = (Path.home() / "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current"
                / "Rex Server.app/Contents/MacOS/rex")
 HEADER = "rex"
-FOOTER = "space  enter  j/k  1-9 A-Z  ctrl+/  q"
+FOOTER = "space  enter  j/k  1-9 A-Z  n  ctrl+/  q"
+NEW_MENU = "new: r pane right  b pane below  w window  s session"
 LOADING = "rex \u2026"
 EMPTY = "no terminals"
 RESET = "\x1b[22;39m"
@@ -117,7 +118,7 @@ KEYS = {
     b"\x1b[A": "up", b"\x1bOA": "up", b"k": "up", b"\x10": "up",
     b"\x1b[B": "down", b"\x1bOB": "down", b"j": "down", b"\x0e": "down",
     b"\r": "enter", b"\n": "enter", b"\x1b": "quit", b"q": "quit", b"\x03": "quit", b"\x1f": "preview",
-    b" ": "check",
+    b" ": "check", b"n": "new", b"r": "right", b"b": "below", b"w": "window", b"s": "session",
 }
 # kitty keyboard protocol flag 1 (disambiguate): Escape arrives as CSI 27 u, so a lone ESC byte is always the start of
 # a sequence and the picker never has to guess. Terminals without the protocol ignore it and keep legacy bytes.
@@ -624,6 +625,35 @@ def Refresh(rex, row, deadline=None):
     return {**Row(row, row["block"], size, clients), "agent": row.get("agent")}
 
 
+def NewTerminal(rex, row, place):
+    # A login shell in a pane "right" of or "below" the row's block, in a new Rex "window" of the row's session, or in a
+    # new "session". Rex keeps its focus, so other clients keep their view. The shell starts in the picker's
+    # directory, which handle_result sets to the directory of the kitty window under the picker.
+    anchor = (row.get("block") or {}).get("block_id")
+    if place in ("right", "below") and not anchor:
+        raise RexError("no terminal block to split")
+    try:
+        cwd = os.getcwd()
+    except OSError as error:
+        raise RexError(f"no working directory: {error}") from None
+    try:
+        if place == "session":
+            made = RunJson(rex, "new", "--json", "-c", cwd)
+            row = {"session_id": made["session_id"]}
+            made = made["initial_windows"][0]
+        elif place == "window":
+            made = RunJson(rex, "window", "new", "-s", row["session_id"], "--focus=false", "--json", "-c", cwd)
+        else:
+            made = RunJson(rex, "split", "-s", row["session_id"], "-b", anchor, "--split", place, "--focus=false",
+                           "--json", "-c", cwd)
+        blockId = made["block_ids"][0]
+    except (TypeError, KeyError, IndexError):
+        blockId = None
+    if not (isinstance(blockId, str) and isinstance(row.get("session_id"), str)):
+        raise RexError("Rex did not report the new terminal block")
+    return Row(row, {"label": None, "id": ShortId(blockId), "block_id": blockId}, None, {})
+
+
 def ControlRefresh(row, deadline):
     target = {"session_id": row["session_id"], "block_id": row["block"]["block_id"], "args": {}}
     with ControlSession(deadline) as control:
@@ -1094,7 +1124,7 @@ def Pick(fd=None, out=None):
         rows = Rows(Snapshot(rex))
         unread = bytearray()
         actions = KeyActions(fd, unread)
-        cursor, status, show, previews, checked = 0, "", None, {}, set()
+        cursor, status, show, previews, checked, choosing = 0, "", None, {}, set(), False
         while True:
             size = os.get_terminal_size(fd)
             row = rows[cursor] if rows else {}
@@ -1112,6 +1142,21 @@ def Pick(fd=None, out=None):
                 previews[PreviewKey(row)] = PreviewBody(row)
                 continue
             action = next(actions, "quit")
+            if action == "new" and rows:
+                choosing, status = True, NEW_MENU
+                continue
+            if choosing or action == "new":
+                # The key after n says where the terminal goes; any other key closes the menu. With no rows, n makes a
+                # session.
+                place = action if choosing else "session"
+                choosing, status = False, ""
+                if place in ("right", "below", "window", "session"):
+                    try:
+                        return [NewTerminal(rex, row, place)], "attach", []
+                    except RexError as error:
+                        where = f" in {row.get('label') or row.get('id')}" if row else ""
+                        status = f"cannot create a terminal{where}: {error}"
+                continue
             if action == "quit" or not rows:
                 return None
             if action == "preview":
@@ -1967,6 +2012,57 @@ def CheckPreview():
 
     fetched, result, painted = Drive(99, [b"j", b" ", b"3", b"\r"], refresh=FailOnce, listings=[picked, [picked[0], picked[2]]])
     assert Ids(result) == (["b2"], "attach") and refreshes == ["b2", "b2"], ("a dropped block leaves the selection", result)
+
+    assert [Action(key) for key in (b"n", b"r", b"b", b"w", b"s", b"\x0e", b"\x1b[110;5u")] == \
+        ["new", "right", "below", "window", "session", "down", "down"], "n, its menu keys and ctrl+n"
+    menu, here, calls = "new: r pane right  b pane below  w window  s session", os.getcwd(), []
+
+    def Made(rex, *args, deadline=None, script=None, env=None):
+        calls.append(args)
+        if args[0] == "new":
+            return {"session_id": "session:fresh-0a1b2c", "initial_windows": [
+                {"window_id": "window:w-000001", "block_ids": ["block:n-00000a"], "revision": 1}]}
+        return {"block_ids": ["block:n-00000b"], "revision": 2}
+
+    with patch(f"{__name__}.RunJson", side_effect=Made):
+        for key, call in ((b"r", ("split", "-s", "s", "-b", "b1", "--split", "right")),
+                          (b"b", ("split", "-s", "s", "-b", "b1", "--split", "below")),
+                          (b"w", ("window", "new", "-s", "s"))):
+            calls.clear()
+            fetched, result, painted = Drive(99, [b"j", b" ", b"n", key])
+            made = result[0][0]
+            assert menu in painted.split("\x1b[2J")[-1] and calls == [(*call, "--focus=false", "--json", "-c", here)] \
+                and result[1:] == ("attach", []) and len(result[0]) == 1 \
+                and (made["session_id"], made["label"], made["block"]["block_id"], made["block"]["id"]) \
+                == ("s", "work", "block:n-00000b", "00000b"), ("n then a place", key, calls, result)
+        for keys, listing in (([b"n", b"s"], picked), ([b"n"], [])):
+            calls.clear()
+            made = Drive(99, keys, listings=[listing])[1][0][0]
+            assert calls == [("new", "--json", "-c", here)] \
+                and (made["session_id"], made["id"], made["block"]["block_id"]) \
+                == ("session:fresh-0a1b2c", "0a1b2c", "block:n-00000a"), ("a new session", keys, calls)
+        calls.clear()
+        made = Drive(99, [b"k", b"n", b"w"], listings=[blockless])[1][0][0]
+        assert calls == [("window", "new", "-s", "s2", "--focus=false", "--json", "-c", here)] \
+            and made["label"] == "gone", ("a window in a session without a terminal block", calls)
+        calls.clear()
+        fetched, result, painted = Drive(99, [b"k", b"n", b"r", b"q"], listings=[blockless])
+        assert result is None and calls == [] \
+            and "cannot create a terminal in gone: no terminal block to split" in painted.split("\x1b[2J")[-1], \
+            "a pane needs a block to split"
+        fetched, result, painted = Drive(99, [b"n", b"j", b"\r"])
+        assert Ids(result) == (["b0"], "attach") and calls == [] and menu not in painted.split("\x1b[2J")[-1], \
+            "another key closes the menu and does nothing else"
+        assert Drive(99, [b"r", b"b", b"w", b"s", b"q"])[1] is None and calls == [], "menu keys alone do nothing"
+        assert Drive(99, [b"j"], listings=[[]])[1] is None and calls == [], "other keys still close an empty picker"
+    for reply, message in ((RexError("server is draining"), "server is draining"),
+                           ({"window_id": "w"}, "Rex did not report the new terminal block"),
+                           (["block:x"], "Rex did not report the new terminal block"),
+                           ({"block_ids": [5]}, "Rex did not report the new terminal block")):
+        with patch(f"{__name__}.RunJson", side_effect=[reply]):
+            fetched, result, painted = Drive(99, [b"n", b"r", b"q"])
+        assert result is None and f"cannot create a terminal in work: {message}" in painted.split("\x1b[2J")[-1], \
+            ("a failed n stays in the picker", reply)
 
 
 def CheckChrome():

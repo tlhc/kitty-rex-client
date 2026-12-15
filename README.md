@@ -57,6 +57,7 @@ State marks: `▸` working, `!` blocked, `○` idle, `·` done, `x` error.
 | `space` | Check or uncheck the row under the cursor |
 | `j`, `k`, arrow keys, `ctrl+n`, `ctrl+p` | Move the cursor |
 | `1`–`9`, `A`–`Z` | Attach that row directly |
+| `n` | Create a terminal in the current kitty window's directory and attach it. The next key picks where: `r` a pane right of the cursor row's block, `b` a pane below it, `w` a new Rex window in its session, `s` a new session; other keys cancel. With no sessions, `n` creates a session |
 | `ctrl+/` | Show or hide the preview |
 | `q`, `esc`, `ctrl+c` | Close the picker |
 

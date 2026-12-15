@@ -349,6 +349,21 @@ class RemoteControlTest(unittest.TestCase):
                     self.assertEqual(rex.OverlayEnvironment(), expected)
 
 
+class OverlayLaunchTest(unittest.TestCase):
+    def test_the_picker_starts_in_the_directory_of_the_window_it_covers(self):
+        for cwd, expected in (("/work/a b", ["--cwd", "/work/a b"]), (None, []), ("", [])):
+            with self.subTest(cwd=cwd):
+                window = SimpleNamespace(cwd_of_child=cwd, overlay_type=None, user_vars={})
+                window.tabref = lambda window=window: SimpleNamespace(windows=[window])
+                boss = Mock(window_id_map={5: window})
+                with patch.object(rex, "OverlayEnvironment", return_value=["--env", "E=1"]), \
+                        patch.object(rex, "PickerCommand", return_value=["picker"]):
+                    rex.handle_result([str(KITTEN)], "", 5, boss)
+                self.assertEqual(list(boss.launch.call_args.args),
+                                 ["--type=overlay", "--next-to", "id:5", "--source-window", "id:5", "--var",
+                                  "rex_list=1", *expected, "--env", "E=1", "picker"])
+
+
 class FakeKitty:
     # Windows by id with their tab and user vars, answering the way kitty 0.51.1 did in a private instance: launch
     # answers with the new window's id, a tab match by var finds a tab through any of its windows or fails with

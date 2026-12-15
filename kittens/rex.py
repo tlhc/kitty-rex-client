@@ -417,8 +417,11 @@ def handle_result(args, answer, target_window_id, boss):
             candidate.close()
             return
     target = f"id:{target_window_id}"
+    # n in the picker starts a Rex terminal in the picker's directory, so the picker starts in this window's. The path
+    # is literal: kitty turns a --cwd=current launch from a window running kitten ssh into an ssh command.
+    cwd = window.cwd_of_child
     boss.launch("--type=overlay", "--next-to", target, "--source-window", target, "--var", "rex_list=1",
-                *OverlayEnvironment(), *PickerCommand(KittenFile(args[0])))
+                *(["--cwd", cwd] if cwd else []), *OverlayEnvironment(), *PickerCommand(KittenFile(args[0])))
 
 
 handle_result.no_ui = True
