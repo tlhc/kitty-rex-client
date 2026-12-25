@@ -838,7 +838,7 @@ def TargetLabel(row):
 def WarningLine(row):
     size = row.get("size") or {}
     return (f"{TargetLabel(row)} owned by {OwnerText(row['owner'])} at {size.get('columns')}x{size.get('rows')}; "
-            "kitty shows the owner's layout")
+            "new attachments take size control")
 
 
 def Plain(text):
@@ -1276,7 +1276,7 @@ def Pick(fd=None, out=None):
                     continue
                 if owned := [item for item in picked if item.get("owner")]:
                     warning = WarningLine(owned[0]) if len(owned) == 1 else \
-                        f"{len(owned)} blocks are held by other clients; kitty shows each owner's layout"
+                        f"{len(owned)} blocks are held by other clients; new attachments take size control"
                     Draw(out, Render(rows, cursor, os.get_terminal_size(fd), "warning: " + warning, preview, checked))
                     time.sleep(1.0)
                 return picked, "here" if action == "open-here" else "tabs", failed
@@ -2325,7 +2325,7 @@ def SelfCheck():
     assert owned["owner"] == {"client_id": "client:01a2-0e26ce", "name": "Rex", "label": "iPhone",
                               "platform": "ios", "kind": "app"}
     assert owned["size"] == {"columns": 46, "rows": 33, "cell_width_px": 24, "cell_height_px": 60}
-    assert WarningLine(owned) == "work a93a9c owned by Rex iPhone (0e26ce) at 46x33; kitty shows the owner's layout"
+    assert WarningLine(owned) == "work a93a9c owned by Rex iPhone (0e26ce) at 46x33; new attachments take size control"
     free = Row({"session_id": "session:t", "label": "free"}, {"block_id": "block:c", "label": "shell"},
                {**size, "owner": None}, clients)
     assert free["owner"] is None and "error" not in free

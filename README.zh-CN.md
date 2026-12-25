@@ -70,4 +70,6 @@ kitty-rex-client 让 kitty 作为客户端使用本机的 Rex server，可以和
 
 接入时，kitty 在当前 tab 新开窗口，标题是 `rex <会话名> <block ID>`，picker 随即关闭。这个 block 已经有 kitty 窗口时，kitty 切到那个窗口。接入失败时，新窗口显示错误信息，按任意键后关闭。
 
-其他客户端持有 block 时，例如手机上的 Rex app，picker 先在状态行提示一秒。接入后，kitty 按持有者的尺寸显示。
+其他客户端持有 block 时，选择器先提示一秒。新建交互式连接时，kitty 只接管目标 block 的终端尺寸。切回已经打开的 kitty 窗口不会重新接管。
+
+其他客户端仍可主动接管，例如在 iPhone 的 Rex 中点按对应分屏。仅连接服务器不保证切换尺寸。其他客户端持有期间，缩放 kitty 或中继自动重连都不会强制抢回。持有者离开后，Rex 按队列选择下一位持有者。如果轮到 kitty，它会重新应用当前窗口尺寸。

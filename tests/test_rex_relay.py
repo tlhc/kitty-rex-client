@@ -387,13 +387,28 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(methods.count(rex_relay.RESIZE), 2)
         self.assertEqual(errors, b"")
 
+    async def test_tty_claims_only_its_block_once_across_reconnect(self):
+        for scenario in ("resume_owner", "replace_owner", "lost_take"):
+            with self.subTest(scenario=scenario):
+                claims = []
+                _, methods, _, errors = await self.ReconnectProbe(scenario, claims)
+                target = {"session_id": "session:id", "block_ids": ["block:id"]}
+                expected = [dict(target, mode="take")]
+                if scenario != "resume_owner":
+                    expected.append(dict(target, mode="request"))
+                self.assertEqual(claims, expected)
+                self.assertLess(methods.index("session.attach"), methods.index("session.own_block"))
+                self.assertLess(methods.index("session.own_block"), methods.index(rex_relay.RESIZE))
+                self.assertEqual(methods.count("session.attach"), 2)
+                self.assertEqual(errors, b"")
+
     async def test_voluntary_stop_closes_data_with_1000(self):
         _, methods, output, errors = await self.ReconnectProbe("stop")
         self.assertIn("data.close:1000", methods)
         self.assertEqual(output, b"voluntary")
         self.assertEqual(errors, b"")
 
-    async def ReconnectProbe(self, scenario):
+    async def ReconnectProbe(self, scenario, claims=None):
         handshakes = []
         methods = []
         control = None
@@ -416,8 +431,15 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
                     await ws.send(b"\x82\x02")
                     return
                 await ws.send(WELCOME)
-                if scenario == "paint_owner":
+                if scenario == "paint_owner" or claims is not None:
                     await ws.send(Snapshot() + b"live")
+                    if claims is not None:
+                        if len(handshakes) == 1 and scenario != "lost_take":
+                            control.transport.abort()
+                        if scenario != "lost_take":
+                            await asyncio.wait_for(resizedAgain.wait(), 3)
+                        await ws.close(4000, "block closed")
+                        return
                     await control.send(json.dumps({"type": "event", "payload": {
                         "type": "session_event", "payload": {"session_id": "session:id", "event": {
                             "type": "block_owner_changed", "payload": {
@@ -460,13 +482,20 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             welcomes += 1
             if welcomes == 2:
                 self.assertEqual(request.get("reconnect_token"), "reconnect-control")
+            replaced = scenario == "replace_owner" and welcomes > 1
             await ws.send(json.dumps({"type": "welcome", "protocol": "rex.control.v1", "api_revision": 31,
-                                      "client": {"id": "client:stable", "reconnect_token": "reconnect-control",
-                                                 "resumed": welcomes > 1}}))
+                                      "client": {"id": "client:new" if replaced else "client:stable",
+                                                 "reconnect_token": "reconnect-control",
+                                                 "resumed": welcomes > 1 and not replaced}}))
             async for message in ws:
                 request = json.loads(message)
                 method = request["method"]
                 methods.append(method)
+                if method == "session.own_block" and claims is not None:
+                    claims.append(request["payload"])
+                    if scenario == "lost_take" and welcomes == 1:
+                        ws.transport.abort()
+                        return
                 if method == "target.resolve":
                     kind = request["payload"]["kinds"][0]
                     result = {"results": [{"status": "resolved", "target": {kind + "_id": kind + ":id"}}]}
@@ -477,18 +506,20 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
                     result = {"content": "paint"}
                 else:
                     result = {}
-                if method == rex_relay.RESIZE and methods.count(method) == 2:
+                if method == rex_relay.RESIZE and methods.count(method) == 2 and claims is None:
                     self.assertEqual(request["payload"]["args"],
                                      {"columns": 80, "rows": 24, "cell_width_px": 10, "cell_height_px": 20})
                     resizedAgain.set()
                 await ws.send(json.dumps({"type": "response", "id": request["id"], "payload": result}))
+                if welcomes == 2 and method == rex_relay.RESIZE:
+                    resizedAgain.set()
                 if welcomes == 2 and method == "session.attach":
                     attached.set()
 
         with tempfile.TemporaryDirectory(dir="/tmp") as directory:
             socketPath = directory + "/s"
             async with unix_serve(Handler, socketPath, subprotocols=["rex.control.v1", "rex.data.terminal.v1"]):
-                if scenario == "paint_owner":
+                if scenario == "paint_owner" or claims is not None:
                     readFd, writeFd = pty.openpty()
                     try:
                         fcntl.ioctl(writeFd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 800, 480))

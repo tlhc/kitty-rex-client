@@ -70,4 +70,6 @@ When `enter` opens checked rows, each new tab is titled `rex <session>`, with th
 
 Attaching opens a new kitty window in the current tab, titled `rex <session> <block ID>`, and closes the picker. When the block already has a kitty window, kitty focuses that window. If attaching fails, the new window shows the error and closes after you press a key.
 
-When another client holds a block, such as the Rex app on a phone, the picker shows a notice in its status line for one second. After attaching, kitty shows the block at the owner's size.
+When another client owns a block, the picker shows a one-second notice. A new interactive attachment takes control of that block's terminal size. Focusing an existing kitty window doesn't take control again.
+
+Another client can take over, for example when you tap the pane in Rex on iPhone. Connecting alone doesn't guarantee a handoff. While that client owns the block, resizing kitty or reconnecting the relay doesn't force a takeover. When the owner leaves, Rex selects the next claimant. If kitty regains ownership, it reapplies its current size.

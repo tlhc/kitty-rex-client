@@ -583,10 +583,17 @@ async def RunRelay(socketPath, session, block, inputFd, display, revision, disab
             if target and "not_found" in str(error):
                 raise RelayExit(0) from error
             raise
-        if not target:
+        firstAttach = not target
+        if firstAttach:
             blockId = await control.Resolve("block", block or "", sessionId)
             target.update(session_id=sessionId, block_id=blockId)
         if display.isTty:
+            # A lost take reply must not make a reconnect steal the block back.
+            if firstAttach or link.clientId != control.clientId:
+                await control.Call("session.own_block", {
+                    "session_id": sessionId, "block_ids": [target["block_id"]],
+                    "mode": "take" if firstAttach else "request",
+                })
             if not attached:
                 initialSize = await Resize(control, target, fd, None)
             else:
