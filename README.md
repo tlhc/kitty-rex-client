@@ -6,7 +6,7 @@ kitty-rex-client makes kitty a client of the local Rex server, so you can use it
 
 Press a shortcut in kitty and a picker opens in the current tab, listing the terminal blocks of every session. Pick a block and kitty opens a new window attached to it.
 
-![Open the picker, which previews the session under the cursor, attach to a working Claude Code session, then reopen the picker and switch to a Codex session](assets/picker_demo.gif)
+![Open the picker, which previews the session under the cursor, attach to a working Claude Code session, reopen the picker to switch to a Codex session, then check two rows](assets/picker_demo.gif)
 
 ## Install
 
@@ -49,7 +49,7 @@ Press `cmd+shift+r` to open the picker and press it again to close it. The picke
 | Resume | When space permits, `ready` means Rex chose a trusted restart record, `check` means the chosen record lacks trust, `none` means no record was chosen, and `?` means unavailable. This does not guarantee process recovery. |
 | Note | The owner when another client holds the block, or the error when the block cannot be read |
 
-State marks: `▸` working, `!` blocked, `○` idle, `·` done, `x` error.
+State marks: `▸` working, `!` blocked, `○` idle, `·` done, `x` error. The top of the picker counts each state.
 
 | Key | Action |
 |---|---|

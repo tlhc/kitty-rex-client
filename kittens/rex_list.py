@@ -26,21 +26,36 @@ from rex_protocol import API_MIN_REVISION, API_REVISION, CONTROL_PROTOCOL
 TERMINAL = "com.superlogical.terminal"
 DEFAULT_REX = (Path.home() / "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current"
                / "Rex Server.app/Contents/MacOS/rex")
-HEADER = "rex"
-FOOTER = "space  enter  j/k  1-9 A-Z  n  ctrl+/  q"
-NEW_MENU = "new: r pane right  b pane below  w window  s session"
+# What the footer offers, most useful first: hints that do not fit are left out from the end.
+HINTS = (("enter", "attach"), ("space", "select"), ("n", "new"), ("q", "quit"), ("ctrl+/", "preview"),
+         ("1-9 A-Z", "attach row"), ("j/k", "move"))
+EMPTY_HINTS = (("n", "new"), ("q", "quit"))
+NEW_HINTS = (("r", "right"), ("b", "below"), ("w", "window"), ("s", "session"), ("esc", "cancel"))
+CHECKED_HINTS = (("enter", "open in tabs"), ("shift+enter", "open here"), ("space", "select"))
+PREVIEW_HINTS = (("ctrl+/", "hide"),)
+# The list box beside a preview is at least this wide: room for four HINTS, or two CHECKED_HINTS.
+LIST_COLUMNS = 47
 LOADING = "rex \u2026"
 EMPTY = "no terminals"
-RESET = "\x1b[22;39m"
+RESET = "\x1b[22;27;39m"
+BOLD = "\x1b[1m"
 DIM = "\x1b[2m"
+RED = "\x1b[31m"
+GREEN = "\x1b[32m"
+YELLOW = "\x1b[33m"
 RULE = "\u2500"
 VERTICAL = "\u2502"
 TOP_CORNERS = "\u256d\u256e"
 BOTTOM_CORNERS = "\u2570\u256f"
+# A session's further blocks hang off its first row; the last one closes the branch.
+BRANCH, LAST_BRANCH = "\u251c\u2500", "\u2570\u2500"
+# The cursor bar on the left edge of the box and the scroll thumb on the right one.
+HALF_BLOCK = "\u258c"
+# kitty draws these rounded ends itself, whatever the font.
+BADGE_ENDS = "\ue0b6\ue0b4"
 ROW_KEYS = "123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 FOCUSED_MARK = "\u25cf"
 CHECK_MARK = "\u2713"
-RED = "\x1b[31m"
 # The preview box shows the cursor row's last screen when the picker is at least this wide; ctrl+/ toggles it.
 PREVIEW_COLUMNS = 100
 PREVIEW_BUDGET = 0.25
@@ -115,11 +130,11 @@ if owned then out.clients = Call("client.list", {}) end
 return out
 """
 STATE_MARKS = {
-    "working": ("\u25b8", "\x1b[32m"),
-    "blocked": ("!", "\x1b[31m"),
+    "working": ("\u25b8", GREEN),
+    "blocked": ("!", RED),
     "idle": ("\u25cb", "\x1b[2;36m"),
     "done": ("\u00b7", DIM),
-    "error": ("x", "\x1b[31m"),
+    "error": ("x", RED),
 }
 KEYS = {
     b"\x1b[A": "up", b"\x1bOA": "up", b"k": "up", b"\x10": "up",
@@ -143,6 +158,16 @@ CSI_U_ACTIONS = {
     (57414, 0): "enter", (57419, 0): "up", (57420, 0): "down", (47, CTRL): "preview", (13, SHIFT): "open-here",
 }
 KEYPAD_ZERO, KEYPAD_NINE = 57399, 57408
+
+
+def Theme(value):
+    colors = [tuple(bytes.fromhex(color)) for color in re.findall(r"#([0-9a-f]{6})\b", value)]
+    return colors if len(colors) == 3 else None
+
+
+# kitty's background and the two ends of the frame gradient, which handle_result hands to the overlay. Without them, as
+# when `list` runs in a terminal, the frame is dim and the cursor row reversed.
+THEME = Theme(os.environ.get("REX_OVERLAY_COLORS", ""))
 
 
 class RexError(Exception):
@@ -815,8 +840,10 @@ def PreviewKey(row):
 def PreviewFor(row, body):
     size = row.get("size") or {}
     dims = f"{size.get('columns')}x{size.get('rows')}" if size else ""
-    title = "  ".join(part for part in ((row.get("agent") or {}).get("app") or "terminal", BlockShort(row), dims)
-                      if part)
+    glyph, style = StateMark(row)
+    app = f"{glyph} {(row.get('agent') or {}).get('app') or 'terminal'}".lstrip()
+    details = "".join(f"  {part}" for part in (BlockShort(row), dims) if part)
+    title = [(app, CellWidth(app), BOLD + style), (details, CellWidth(details), DIM)]
     if not row.get("block"):
         body = {"message": row.get("error") or "no terminal", "style": RED}
     return {"title": title, **(body or {"message": "\u2026", "style": DIM})}
@@ -895,7 +922,28 @@ def Paint(text, width, style=""):
     return Join([(Fit(text, width), width, style)], width)
 
 
-def Join(parts, width, reverse=False):
+def Mix(low, high, share):
+    return tuple(round(a + (b - a) * share) for a, b in zip(low, high))
+
+
+def Rgb(color, layer=38):
+    return "\x1b[{};2;{};{};{}m".format(layer, *color)
+
+
+def Border(glyphs, column, total, share=0.75):
+    # Frame glyphs starting at a 0-based screen column. One gradient spans the picker, so both boxes share it.
+    if not THEME:
+        return f"{DIM}{glyphs}\x1b[0m"
+    background, left, right = THEME
+    return "".join(Rgb(Mix(background, Mix(left, right, (column + index) / max(1, total - 1)), share)) + glyph
+                   for index, glyph in enumerate(glyphs)) + "\x1b[0m"
+
+
+def Tint():
+    return Rgb(Mix(THEME[0], THEME[1], 0.22), 48)
+
+
+def Join(parts, width, cursor=False):
     chunks = []
     used = 0
     for text, cells, style in parts:
@@ -904,13 +952,50 @@ def Join(parts, width, reverse=False):
         take = min(cells, width - used)
         if take <= 0:
             break
-        chunks.append((Fit(text, take), "" if reverse else style))
+        chunks.append((Fit(text, take), style))
         used += take
     if used < width:
         chunks.append((" " * (width - used), ""))
-    if reverse:
+    if cursor and not THEME:
+        # Reversed, a colored glyph would be a colored block, so the row is one plain span.
         return "\x1b[7m" + "".join(chunk for chunk, _ in chunks) + "\x1b[0m"
-    return "".join(f"{style}{chunk}{RESET}" if style else chunk for chunk, style in chunks) + "\x1b[0m"
+    # RESET leaves the background alone, so the tint runs on under every chunk.
+    tint = Tint() if cursor else ""
+    return tint + "".join(f"{style}{chunk}{RESET}" if style else chunk for chunk, style in chunks) + "\x1b[0m"
+
+
+def Cells(parts):
+    return sum(cells for _, cells, _ in parts)
+
+
+def Badge(text):
+    if not THEME:
+        return [(f" {text} ", len(text) + 2, f"\x1b[1;7m{YELLOW}")]
+    return [(BADGE_ENDS[0], 1, YELLOW), (text, len(text), f"\x1b[1;7m{YELLOW}"), (BADGE_ENDS[1], 1, YELLOW)]
+
+
+def Hints(hints, width, style=""):
+    parts = []
+    for key, action in hints:
+        hint = [("  ", 2 * bool(parts), ""), (key, len(key), style), (f" {action}", len(action) + 1, DIM)]
+        if Cells(parts + hint) > width:
+            break
+        parts += hint
+    return parts
+
+
+def StateMark(row):
+    state = (row.get("agent") or {}).get("state")
+    return STATE_MARKS.get(state, STATE_MARKS["idle"]) if state else ("", "")
+
+
+def StateCounts(rows):
+    counts = Counter(StateMark(row) for row in rows)
+    parts = []
+    for glyph, style in STATE_MARKS.values():
+        if count := counts[glyph, style]:
+            parts += [("  ", 2 * bool(parts), ""), (f"{glyph} {count}", 2 + len(str(count)), style)]
+    return parts
 
 
 def BlockShort(row):
@@ -959,43 +1044,54 @@ def SessionHeads(rows, width):
     return heads
 
 
-def RowLine(row, key, session, group, widths, width, reverse, checked=False):
+def RowLine(row, key, session, group, widths, width, cursor, checked=False):
+    # session is the session's name on the first row of a group and a branch on the others.
     sessionWidth, blockWidth, stateWidth, appWidth, resumeWidth = widths
-    agent = row.get("agent") or {}
-    state = agent.get("state")
-    glyph, stateStyle = STATE_MARKS.get(state, STATE_MARKS["idle"]) if state else ("", "")
-    mark = FOCUSED_MARK if (row.get("block") or {}).get("focused") else " "
-    note = Note(row)
-    noteStyle = "\x1b[31m" if row.get("error") else "\x1b[2;33m" if row.get("owner") else ""
+    glyph, stateStyle = StateMark(row)
+    blockId = BlockShort(row)
+    labelWidth = CellWidth(BlockWhere(row, blockWidth).removesuffix(blockId))
     parts = [
         (key, 1, DIM),
-        (CHECK_MARK if checked else " ", 1, "\x1b[32m" if checked else ""),
-        (mark, 1, "\x1b[33m" if mark == FOCUSED_MARK else ""),
+        (CHECK_MARK if checked else " ", 1, GREEN if checked else ""),
+        (FOCUSED_MARK if (row.get("block") or {}).get("focused") else " ", 1, YELLOW),
         (" ", 1, ""),
     ]
     for text, cells, style in (
-        (session if group else VERTICAL, sessionWidth, "\x1b[1m" if group else DIM),
-        (BlockWhere(row, blockWidth), blockWidth, ""),
+        (session, sessionWidth, BOLD if group else DIM),
+        (BlockWhere(row, blockWidth), labelWidth - 1, ""),
+        (blockId, blockWidth - labelWidth, DIM),
         (glyph, stateWidth, stateStyle),
-        (agent.get("app") or "", appWidth, stateStyle),
-        ("resume:" + row["resume"] if row.get("resume") else "", resumeWidth, DIM),
-        (note, width, noteStyle),
+        ((row.get("agent") or {}).get("app") or "", appWidth, stateStyle),
+        ("resume:" + row["resume"] if row.get("resume") else "", resumeWidth,
+         YELLOW if row.get("resume") == "check" else DIM),
+        (Note(row), width, RED if row.get("error") else "\x1b[2;33m"),
     ):
-        if cells:
+        if cells > 0:
             parts.extend(((text, cells, style), (" ", 1, "")))
-    return Join(parts, width, reverse)
+    return Join(parts, width, cursor)
 
 
-def DimGlyph(glyph):
-    return f"{DIM}{glyph}\x1b[0m"
+def FrameLine(title, tail, width, corners, column, total):
+    # Corner, title, rule, tail, corner, starting at a 0-based screen column. A title that is too long is cut, a tail
+    # that does not fit is left out.
+    lead, end = (corners[0] + RULE + " ", RULE + corners[1]) if corners else ("", "")
+    room = width - len(lead) - len(end) - 1
+    used = min(room, Cells(title))
+    side = Cells(tail) + 2 if tail else 0
+    if used + side > room:
+        side = 0
+    rule = Border(RULE * (room - used - side), column + len(lead) + used + 1, total)
+    return (Border(lead, column, total) + Join(title, used) + " " + rule + (f" {Join(tail, side - 2)} " if side else "")
+            + Border(end, column + width - len(end), total))
 
 
-def FrameLine(parts, width, corners=""):
-    cells = width - bool(corners)
-    if corners:
-        parts = [(corners[0] + RULE + " ", 3, DIM), *parts]
-    line = Join([*parts, (" " + RULE * cells, cells, DIM)], cells)
-    return line + DimGlyph(corners[1]) if corners else line
+def ScrollThumb(first, capacity, count):
+    # The visible rows whose right edge is the scroll thumb: none when every row fits.
+    if count <= capacity:
+        return range(0)
+    size = max(1, capacity * capacity // count)
+    start = first + first * (capacity - size) // (count - capacity)
+    return range(start, start + size)
 
 
 def Note(row):
@@ -1014,7 +1110,7 @@ def PreviewLayout(rows, terminalSize):
     needed = ListWidth(rows)
     if needed + 25 > width or not any(row.get("resume") for row in rows):
         needed = min(needed, width // 2)
-    listWidth = max(CellWidth(FOOTER) + 6, needed)
+    listWidth = max(LIST_COLUMNS, needed)
     return listWidth if height >= 3 and width - listWidth - 1 >= 24 else None
 
 
@@ -1046,16 +1142,15 @@ def PreviewBox(preview, left, right, height):
     # left and right are the screen columns of the box edges. Each line moves the cursor there itself, so text whose
     # width kitty counts differently from CharCells cannot shift the right edge.
     inner = right - left - 1
-    title = Fit(preview["title"], max(0, inner - 4)).rstrip()
     if "lines" in preview:
         body = [PreviewLine(line, inner) for line in preview["lines"][-(height - 2):]] or [Paint("empty", inner, DIM)]
     else:
         body = [Paint(preview["message"], inner, preview["style"])]
     body += [""] * (height - 2 - len(body))
-    start, edge = f"\x1b[{left}G", DimGlyph(VERTICAL)
-    return ([start + FrameLine([(title, CellWidth(title), "\x1b[1m")], inner + 2, TOP_CORNERS)]
-            + [f"{start}{edge}{line}\x1b[{right}G{edge}" for line in body]
-            + [start + DimGlyph(BOTTOM_CORNERS[0] + RULE * inner + BOTTOM_CORNERS[1])])
+    start, near, far = f"\x1b[{left}G", Border(VERTICAL, left - 1, right), Border(VERTICAL, right - 1, right)
+    return ([start + FrameLine(preview["title"], [], inner + 2, TOP_CORNERS, left - 1, right)]
+            + [f"{start}{near}{line}\x1b[{right}G{far}" for line in body]
+            + [start + FrameLine(Hints(PREVIEW_HINTS, inner - 4), [], inner + 2, BOTTOM_CORNERS, left - 1, right)])
 
 
 def PickerLayout(rows, terminalSize, preview):
@@ -1067,7 +1162,7 @@ def PickerLayout(rows, terminalSize, preview):
     return split, boxed, widths, SessionHeads(rows, widths[0])
 
 
-def Render(rows, cursor, terminalSize, status, preview=None, checked=frozenset(), layout=None):
+def Render(rows, cursor, terminalSize, status, preview=None, checked=frozenset(), layout=None, choosing=False):
     total, height = terminalSize
     if height < 1 or total < 1:
         return ""
@@ -1078,30 +1173,39 @@ def Render(rows, cursor, terminalSize, status, preview=None, checked=frozenset()
     showFooter = height >= 3
     capacity = height - showHeader - showFooter - showStatus
     first = max(0, cursor - capacity + 1)
-    tally = f"  {len(rows)}"
+    # A badge names the mode and the footer lists its keys, so a mode change never moves the rows.
+    mode, hints = (("new", NEW_HINTS) if choosing else (f"{len(checked)} selected", CHECKED_HINTS) if checked
+                   else ("", HINTS if rows else EMPTY_HINTS))
     lines = []
     if showHeader:
-        lines.append(FrameLine([(HEADER, len(HEADER), "\x1b[1m"), (tally, len(tally), DIM)],
-                               width, TOP_CORNERS if boxed else ""))
+        count = str(len(rows))
+        title = [(count, len(count), DIM), *([("  ", 2, ""), *Badge(mode)] if mode else [])]
+        lines.append(FrameLine(title, StateCounts(rows), width, TOP_CORNERS if boxed else "", 0, total))
     innerWidth = width - 2 * boxed
-    edge = DimGlyph(VERTICAL) if boxed else ""
+    near, far = (Border(VERTICAL, 0, total), Border(VERTICAL, width - 1, total)) if boxed else ("", "")
+    thumb = ScrollThumb(first, capacity, len(rows)) if boxed else ()
     if not rows:
-        lines.append(edge + Paint(EMPTY, innerWidth, DIM) + edge)
+        lines.append(near + Paint(" " + EMPTY, innerWidth, DIM) + far)
     for index in range(first, min(first + capacity, len(rows))):
         row = rows[index]
         group = index == first or row["session_id"] != rows[index - 1]["session_id"]
+        last = index + 1 == len(rows) or row["session_id"] != rows[index + 1]["session_id"]
+        head = heads[row["session_id"]] if group else LAST_BRANCH if last else BRANCH
         key = ROW_KEYS[index:index + 1] or " "
-        line = RowLine(row, key, heads[row["session_id"]], group, widths, innerWidth, index == cursor,
-                       PreviewKey(row) in checked)
-        lines.append(edge + line + edge)
+        line = RowLine(row, key, head, group, widths, innerWidth, index == cursor, PreviewKey(row) in checked)
+        # The tint starts right at the bar, which leaves the row key half a cell of room.
+        bar = Tint() + Border(HALF_BLOCK, 0, total, 1) if boxed and THEME and index == cursor else near
+        lines.append(bar + line + (Border(HALF_BLOCK, width - 1, total, 1) if index in thumb else far))
+    if split:
+        # Beside a preview the list box is as tall as the preview box.
+        lines += [near + " " * innerWidth + far] * (showHeader + capacity - len(lines))
     if showStatus:
-        lines.append(edge + Paint(status, innerWidth, "\x1b[33m") + edge)
+        lines.append(near + Paint(" " + status, innerWidth, YELLOW) + far)
     if showFooter:
-        lines.append(FrameLine([(FOOTER, len(FOOTER), DIM)], width, BOTTOM_CORNERS) if boxed
-                     else Paint(FOOTER, width, DIM))
+        keys = Hints(hints, width - 6 if boxed else width, YELLOW if mode else "")
+        lines.append(FrameLine(keys, [], width, BOTTOM_CORNERS, 0, total) if boxed else Join(keys, width))
     if not split:
         return "\r\n".join(lines)
-    lines += [""] * (height - len(lines))
     return "\r\n".join(line + side for line, side in zip(lines, PreviewBox(preview, width + 2, total, height)))
 
 
@@ -1135,7 +1239,8 @@ def Screen(fd, out):
 
 
 def Draw(out, text):
-    out.write("\x1b[H\x1b[2J" + text)
+    # Synchronized output: kitty shows the frame whole instead of the cleared screen first.
+    out.write("\x1b[?2026h\x1b[H\x1b[2J" + text + "\x1b[?2026l")
     out.flush()
 
 
@@ -1221,8 +1326,7 @@ def Pick(fd=None, out=None):
                 layoutRows, layoutSize, layoutPreview = rows, size, wanted
             visible = layout[0] is not None
             preview = PreviewFor(row, previews.get(PreviewKey(row))) if visible else None
-            selection = f"{len(checked)} selected  enter tabs  shift+enter here" if checked else ""
-            Draw(out, Render(rows, cursor, size, status or selection, preview, checked, layout))
+            Draw(out, Render(rows, cursor, size, status, preview, checked, layout, choosing))
             # One fetch per block and picker run, started only while no key is waiting. A key that arrives during
             # a fetch waits for it: 2 ms typically, 24 ms at 100k lines, PREVIEW_BUDGET at most.
             if visible and row.get("block") and PreviewKey(row) not in previews \
@@ -1231,7 +1335,7 @@ def Pick(fd=None, out=None):
                 continue
             action = next(actions, "quit")
             if action == "new" and rows:
-                choosing, status = True, NEW_MENU
+                choosing, status = True, ""
                 continue
             if choosing or action == "new":
                 # The key after n says where the terminal goes; any other key closes the menu. With no rows, n makes a
@@ -1944,7 +2048,7 @@ def CheckPreview():
                "cut \x1b[31"]
     bodies = ({"lines": hostile}, {"lines": [f"line {index}" for index in range(50)]}, {"lines": ["only"]},
               {"lines": []}, {"message": "refused \x1b]0;x\x07", "style": RED}, None)
-    for size in ((100, 20), (160, 40), (61, 8), (60, 8), (100, 2), (24, 10)):
+    for size in ((100, 20), (160, 40), (72, 8), (71, 8), (60, 8), (100, 2), (24, 10)):
         for body in bodies:
             preview = PreviewFor(rows[0], body)
             frame = Render(rows, 0, size, "", preview)
@@ -1952,17 +2056,20 @@ def CheckPreview():
             if layout is None:
                 assert frame == Render(rows, 0, size, ""), (size, "no room for a preview: the plain picker")
                 continue
-            assert layout == max(CellWidth(FOOTER) + 6, min(ListWidth(rows), size[0] // 2)), size
+            assert layout == max(LIST_COLUMNS, min(ListWidth(rows), size[0] // 2)), size
             screen = Cells(frame, size[0])
             height = size[1]
             assert len(screen) == height, size
             assert [line.get(layout + 2) for line in screen] == ["\u256d"] + ["\u2502"] * (height - 2) + ["\u2570"]
             assert [line.get(size[0]) for line in screen] == ["\u256e"] + ["\u2502"] * (height - 2) + ["\u256f"]
             assert all(layout + 1 not in line for line in screen) and screen[0].get(layout) == "\u256e", size
-            footer = Text(screen[min(len(rows) + 1, height - 1)], 1, layout)
-            assert "ctrl+/  q" in footer and footer.endswith("\u256f"), (size, footer)
-            title = "claude-code  b0  120x40"[:size[0] - layout - 7].rstrip()
-            assert Text(screen[0], layout + 2, size[0]).startswith(f"\u256d\u2500 {title} \u2500"), size
+            assert [line.get(1) for line in screen] == ["\u256d"] + ["\u2502"] * (height - 2) + ["\u2570"], \
+                (size, "both boxes fill the height")
+            footer = Text(screen[-1], 1, layout)
+            assert "enter attach  space select  n new  q quit" in footer and footer.endswith("\u256f"), (size, footer)
+            title = "\u25b8 claude-code  b0  120x40"[:size[0] - layout - 7]
+            assert Text(screen[0], layout + 2, size[0]).startswith(f"\u256d\u2500 {title} "), size
+            assert Text(screen[-1], layout + 2, size[0]).startswith("\u2570\u2500 ctrl+/ hide \u2500"), size
             inside = [Text(line, layout + 3, size[0] - 1).rstrip() for line in screen[1:-1]]
             if body is None:
                 assert inside[0] == "\u2026", "not fetched yet"
@@ -1977,7 +2084,7 @@ def CheckPreview():
             else:
                 assert "\ud800" not in frame and (height - 2 < len(hostile) or "\x1b[31mred" in frame), size
     assert PreviewFor({"session_id": "s", "error": "view failed"}, None)["message"] == "view failed"
-    wide = Cells(Render(rows, 0, (100, 20), "", {"title": "\u5de5\u5177  b0", "lines": []}), 100)
+    wide = Cells(Render(rows, 0, (100, 20), "", {"title": [("\u5de5\u5177  b0", 8, "")], "lines": []}), 100)
     assert Text(wide[0], PreviewLayout(rows, (100, 20)) + 2, 100).startswith("\u256d\u2500 \u5de5\u5177  b0 \u2500"), \
         "a wide title keeps its cells"
 
@@ -2037,6 +2144,8 @@ def CheckPreview():
     assert fetched == ["b0", "b1"] and result is None, ("on at 100 columns, once per block", fetched)
     frames = painted.split("\x1b[2J")
     assert "shows b1" in frames[-2] and "shows b0" in frames[-1], "the preview follows the cursor, from the cache"
+    assert all(frame.endswith("\x1b[?2026h\x1b[H") for frame in frames[:-1]) \
+        and all("\x1b[?2026l" in frame for frame in frames[1:]), "kitty shows each frame whole"
     fetched, _, painted = Drive(99, [b"\x1f", (60, b"j"), (99, b"j"), b"q"])
     assert fetched == ["b0", "b2"] and "shows b2" in painted.split("\x1b[2J")[-1], \
         "resizing invalidates the layout in both directions"
@@ -2055,7 +2164,7 @@ def CheckPreview():
     owned = lambda rex, row, deadline=None: {**row, "owner": phone if row["block"]["block_id"] == "b1" else None}
     for keys, shown in (([b"2"], None), ([b"j", b"k", b"2"], "pi  b1  80x24")):
         fetched, result, painted = Drive(100, keys, refresh=owned)
-        warning = painted.split("\x1b[2J")[-1]
+        warning = SGR.sub("", painted.split("\x1b[2J")[-1])
         assert "warning: work b1 owned by Rex iPhone" in warning and result[0][0]["owner"] == phone, keys
         assert "pi  b0" not in warning and (shown in warning if shown else "pi  b1" not in warning), \
             ("a row picked by its key shows its own cached preview or none", keys)
@@ -2073,10 +2182,9 @@ def CheckPreview():
     fetched, result, painted = Drive(99, [b" ", b"j", b"j", b" ", b"\r"])
     assert Ids(result) == (["b0", "b2"], "tabs"), ("enter opens checked rows in picker order", result)
     frame = painted.split("\x1b[2J")[-1]
-    assert "2 selected  enter tabs  shift+enter here" in frame, "the selection on the status line"
-    hint = re.sub(r"\x1b\[[0-9;:]*m", "", Drive(100, [b" ", b"j", b" ", b"q"])[2].split("\x1b[2J")[-1])
-    assert "2 selected  enter tabs  shift+enter here" in hint and "\u256d\u2500 pi" in hint, \
-        "the whole hint fits the list box beside a preview"
+    hint = SGR.sub("", Drive(100, [b" ", b"j", b" ", b"q"])[2].split("\x1b[2J")[-1])
+    assert " 2 selected " in hint and "enter open in tabs  shift+enter open here" in hint \
+        and "\u256d\u2500 \u25cb pi" in hint, "the selection's keys fit the list box beside a preview"
     assert frame.count("\u2713") == 2 and "\x1b[32m\u2713" in frame, "a green check after each checked row key"
     assert Ids(Drive(99, [b"j", b" ", b"k", b" ", b"\x1b[13;2u"])[1]) == (["b0", "b1"], "here"), "shift+enter: this tab"
     assert Ids(Drive(99, [b" ", b" ", b"\r"])[1]) == (["b0"], "attach"), "unchecked again: enter attaches the row"
@@ -2117,7 +2225,10 @@ def CheckPreview():
 
     assert [Action(key) for key in (b"n", b"r", b"b", b"w", b"s", b"\x0e", b"\x1b[110;5u")] == \
         ["new", "right", "below", "window", "session", "down", "down"], "n, its menu keys and ctrl+n"
-    menu, here, calls = "new: r pane right  b pane below  w window  s session", os.getcwd(), []
+    menu, here, calls = "r right  b below  w window  s session", os.getcwd(), []
+
+    def Last(painted):
+        return SGR.sub("", painted.split("\x1b[2J")[-1])
 
     def Made(rex, *args, deadline=None, script=None, env=None):
         calls.append(args)
@@ -2133,7 +2244,8 @@ def CheckPreview():
             calls.clear()
             fetched, result, painted = Drive(99, [b"j", b" ", b"n", key])
             made = result[0][0]
-            assert menu in painted.split("\x1b[2J")[-1] and calls == [(*call, "--focus=false", "--json", "-c", here)] \
+            assert menu in Last(painted) and " new " in Last(painted) \
+                and calls == [(*call, "--focus=false", "--json", "-c", here)] \
                 and result[1:] == ("attach", []) and len(result[0]) == 1 \
                 and (made["session_id"], made["label"], made["block"]["block_id"], made["block"]["id"]) \
                 == ("s", "work", "block:n-00000b", "00000b"), ("n then a place", key, calls, result)
@@ -2153,7 +2265,7 @@ def CheckPreview():
             and "cannot create a terminal in gone: no terminal block to split" in painted.split("\x1b[2J")[-1], \
             "a pane needs a block to split"
         fetched, result, painted = Drive(99, [b"n", b"j", b"\r"])
-        assert Ids(result) == (["b0"], "attach") and calls == [] and menu not in painted.split("\x1b[2J")[-1], \
+        assert Ids(result) == (["b0"], "attach") and calls == [] and menu not in Last(painted), \
             "another key closes the menu and does nothing else"
         assert Drive(99, [b"r", b"b", b"w", b"s", b"q"])[1] is None and calls == [], "menu keys alone do nothing"
         assert Drive(99, [b"j"], listings=[[]])[1] is None and calls == [], "other keys still close an empty picker"
@@ -2168,12 +2280,18 @@ def CheckPreview():
 
 
 def CheckChrome():
-    import re
+    from unittest.mock import patch
+
+    colors = [(0, 0, 0), (200, 100, 0), (0, 100, 200)]
+    assert Theme("#000000 #c86400 #0064c8") == colors, "background and two accents"
+    assert [Theme(value) for value in ("", "#000000 #c86400", "#000000 #c86400 blue", "#000 #111 #222")] == [None] * 4
+    tint = Rgb(Mix(colors[0], colors[1], 0.22), 48)
 
     def Strip(line):
-        return re.sub(r"\x1b\[[0-9;]*m", "", line)
+        # The badge has round ends in a themed frame and blank ones in a plain frame.
+        return SGR.sub("", line).translate(dict.fromkeys(map(ord, BADGE_ENDS), " "))
 
-    for count in (8, 16):
+    for count, theme in ((8, None), (16, None), (8, colors), (16, colors)):
         rows = []
         for index in range(count):
             group = "abcd"[index * 4 // count]
@@ -2187,19 +2305,28 @@ def CheckChrome():
             for width in (24, 46, 80, 100):
                 for status in ("", "warning 000000"):
                     for cursor in range(count):
-                        case = count, height, width, status, cursor
-                        styled = Render(rows, cursor, (width, height), status).split("\r\n")
+                        case = count, bool(theme), height, width, status, cursor
+                        with patch(f"{__name__}.THEME", theme):
+                            styled = Render(rows, cursor, (width, height), status).split("\r\n")
                         plain = [Strip(line) for line in styled]
                         showStatus = bool(status and height >= 4)
                         assert len(plain) <= height and all(CellWidth(line) <= width for line in plain), case
-                        assert plain[0].startswith("\u256d\u2500 rex") and plain[0].endswith("\u256e"), case
-                        assert plain[-1].startswith("\u2570\u2500 space") and plain[-1].endswith("\u256f"), case
+                        assert plain[0].startswith(f"\u256d\u2500 {count} \u2500") and plain[0].endswith("\u256e"), case
+                        assert plain[-1].startswith("\u2570\u2500 enter attach ") and plain[-1].endswith("\u256f"), case
                         assert any("warning" in line for line in plain) == showStatus, case
-                        assert all(line.startswith("\u2502") and line.endswith("\u2502") for line in plain[1:-1]), case
-                        cursorLine, = [line for line in styled if "\x1b[7m" in line]
-                        span = cursorLine.split("\x1b[7m", 1)[1].split("\x1b[0m", 1)[0]
-                        assert rows[cursor]["block"]["id"] in span and "\x1b[" not in span, case
-                        assert CellWidth(span) == width - 2 and cursorLine.endswith("\x1b[0m\x1b[2m\u2502\x1b[0m"), case
+                        cursorLine, = [line for line in styled if (tint if theme else "\x1b[7m") in line]
+                        assert [line[0] for line in plain[1:-1]] == \
+                            ["\u258c" if theme and line == cursorLine else "\u2502" for line in styled[1:-1]], case
+                        assert all(line[-1] in "\u2502\u258c" for line in plain[1:-1]), case
+                        span = cursorLine.rsplit(tint if theme else "\x1b[7m", 1)[1].split("\x1b[0m", 1)[0]
+                        assert rows[cursor]["block"]["id"] in span, case
+                        if theme:
+                            assert not re.search(r"\x1b\[(?:[0-9;]*;)?(?:7|4[0-9])[;m]", span), ("one tint", case)
+                            assert span.count(GREEN) >= (width >= 46), ("the state keeps its color", case)
+                        else:
+                            assert "\x1b[" not in span and cursorLine.endswith(
+                                f"\x1b[0m\x1b[2m{plain[styled.index(cursorLine)][-1]}\x1b[0m"), case
+                        assert CellWidth(Strip(span)) == width - 2, case
                         data = plain[1:-1 - showStatus]
                         assert len(data) == min(count, height - 2 - showStatus), case
                         for offset, line in enumerate(data):
@@ -2211,7 +2338,8 @@ def CheckChrome():
                             if newGroup:
                                 assert line[5] == group, case
                             else:
-                                assert line[5] == "\u2502", case
+                                last = index + 1 == count or group != rows[index + 1]["session_id"]
+                                assert line[5] == ("\u2570" if last else "\u251c"), case
                             if width == 46:
                                 assert "claude-code" in line, case
                                 if newGroup:
@@ -2221,11 +2349,16 @@ def CheckChrome():
     for width, height in ((23, 4), (23, 3), (46, 2)):
         for status in ("", "warning"):
             lines = Render(rows, 0, (width, height), status).split("\r\n")
-            assert Strip(lines[0]).startswith("rex") and "\u2500" in lines[0], (width, height, status)
+            assert Strip(lines[0]).startswith(f"{len(rows)} \u2500"), (width, height, status)
             assert not any(Strip(line).startswith("\u2502") for line in lines)
             cursorLine, = [line for line in lines if line.startswith("\x1b[7m")]
             assert CellWidth(Strip(cursorLine)) == width
             assert any("warning" in line for line in lines) == bool(status and height >= 4)
+    for width in range(1, 24):
+        for theme in (None, colors):
+            with patch(f"{__name__}.THEME", theme):
+                lines = Render(rows, 0, (width, 5), "x").split("\r\n")
+            assert [CellWidth(Strip(line)) for line in lines] == [width] * 5, (width, theme)
 
     collisions = [{**rows[index], "label": "same rendered session label", "id": f"id{suffix}00"}
                   for index, suffix in ((0, 1), (4, 2))]
@@ -2241,6 +2374,74 @@ def CheckChrome():
     mixed = [rows[0], {**rows[1], "label": "b", "session_id": "b", "agent": {"app": "pi"}}]
     frames = [Render(mixed, cursor, (80, 3), "").split("\r\n")[1] for cursor in range(2)]
     assert Strip(frames[0]).index("claude-code") == Strip(frames[1]).index(" pi ") + 1, "snapshot column alignment"
+    CheckFrame(rows, colors, Strip)
+
+
+def CheckFrame(rows, colors, strip):
+    from unittest.mock import patch
+
+    states = ["working", "working", "blocked", "unrecognized", "idle", None, "done", "error"]
+    rows = [{**row, "block": {**row["block"], "block_id": row["block"]["id"]}, "agent": {"app": "pi", "state": state}}
+            for row, state in zip(rows, states)]
+
+    def Lines(size, cursor=0, status="", **options):
+        return [strip(line) for line in Render(rows, cursor, size, status, **options).split("\r\n")]
+
+    counts = "\u25b8 2  ! 1  \u25cb 2  \u00b7 1  x 1"
+    assert Lines((47, 12))[0].endswith(f"\u2500 {counts} \u2500\u256e"), "agents per state: unknown is idle, none is left out"
+    assert Lines((31, 12))[0] == "\u256d\u2500 8 " + "\u2500" * 25 + "\u256e", "counts need room"
+    assert f"{GREEN}\u25b8 2{RESET}" in Render(rows, 0, (47, 12), ""), "a count wears its state's color"
+
+    resumed = Render([{**rows[0], "resume": "ready"}, {**rows[1], "resume": "check"}], 0, (60, 4), "")
+    assert f"{YELLOW}resume:check{RESET}" in resumed and f"{YELLOW}resume:ready" not in resumed, "check stands out"
+    for width, hints in ((47, "enter attach  space select  n new  q quit"), (46, "enter attach  space select  n new"),
+                         (63, "enter attach  space select  n new  q quit  ctrl+/ preview"), (24, "enter attach")):
+        assert Lines((width, 12))[-1].strip("\u2570\u256f\u2500 ") == hints, ("whole hints only", width)
+    assert Lines((47, 12), choosing=True)[-1].strip("\u2570\u256f\u2500 ") == "r right  b below  w window  s session"
+    empty = [strip(line) for line in Render([], 0, (47, 12), "").split("\r\n")]
+    assert "no terminals" in empty[1] and empty[-1].startswith("\u2570\u2500 n new  q quit \u2500"), "an empty picker"
+
+    checked = {PreviewKey(rows[1]), PreviewKey(rows[2])}
+    plain, choosing, selected = Lines((47, 6), 3), Lines((47, 6), 3, choosing=True), Lines((47, 6), 3, checked=checked)
+    assert [line[0][:20].rstrip("\u2500 ") for line in (plain, choosing, selected)] == \
+        ["\u256d\u2500 8", "\u256d\u2500 8   new", "\u256d\u2500 8   2 selected"], "only a mode has a badge, after the count"
+    assert plain[1:-1] == choosing[1:-1] == [line.replace("\u2713", " ") for line in selected[1:-1]], "no row moves"
+    assert "".join(line[2] for line in selected[1:-1]) == " \u2713\u2713 ", "checks stand after the row keys"
+
+    def Thumb(height, cursor):
+        return "".join(line[-1] for line in Lines((47, height), cursor)[1:-1])
+
+    assert Thumb(10, 0) == "\u2502" * 8, "no scroll thumb while every row fits"
+    top, middle, bottom = ("\u258c\u258c\u2502\u2502", "\u2502\u258c\u258c\u2502", "\u2502\u2502\u258c\u258c")
+    assert [Thumb(6, cursor) for cursor in (0, 3, 5, 7)] == [top, top, middle, bottom], "the thumb follows the view"
+
+    # One gradient over both boxes: each frame cell takes the color of its screen column.
+    preview = PreviewFor(rows[0], {"lines": ["x"]})
+    with patch(f"{__name__}.THEME", colors):
+        frame = Render(rows, 0, (100, 10), "", preview)
+        ends = [re.escape(Rgb(Mix(colors[0], accent, 0.75))) for accent in colors[1:]]
+        for line in frame.split("\r\n")[:1] + frame.split("\r\n")[-1:]:
+            assert re.match(ends[0] + "[\u256d\u2570]", line), line
+            assert re.search(ends[1] + "[\u256e\u256f]\x1b\\[0m$", line), line
+        seen = {}
+        for line in frame.split("\r\n"):
+            column, style = 0, ""
+            for token in re.findall(r"\x1b\[[0-9;]*[mG]|.", line):
+                if token[-1] == "G" and len(token) > 1:
+                    column = int(token[2:-1]) - 1
+                elif len(token) > 1:
+                    style = token
+                else:
+                    if token in "\u2500\u2502" + TOP_CORNERS + BOTTOM_CORNERS and style.startswith("\x1b[38;2"):
+                        assert seen.setdefault(column, style) == style, ("one color per column", column)
+                    column += 1
+        assert len(set(seen.values())) > 50 and {0, 46, 48, 99} <= set(seen), "a gradient, on all four edges"
+        tint = Rgb(Mix(colors[0], colors[1], 0.22), 48)
+        assert f"{tint}{Rgb(colors[1])}\u258c\x1b[0m{tint}" in frame, "the plain accent, with the tint up to it"
+        for badge, key, options in (("new", "r", {"choosing": True}), ("2 selected", "enter", {"checked": checked})):
+            shown = Render(rows, 0, (100, 10), "", **options)
+            assert f"{YELLOW}\ue0b6{RESET}\x1b[1;7m{YELLOW}{badge}{RESET}{YELLOW}\ue0b4{RESET}" in shown \
+                and f"{YELLOW}{key}{RESET}" in shown, badge
 
 
 def CheckStateCells(rows, strip):
@@ -2266,7 +2467,7 @@ def CheckStateCells(rows, strip):
 
 def SelfCheck():
     if sys.flags.optimize:
-        raise SystemExit("rex_list self-check needs assert statements; run it with python3 -I, not kitty's -OO Python")
+        raise SystemExit("rex_list self-check needs assert statements; run it with python3 -Es, not kitty's -OO Python")
     view = {"active_window_id": "w2", "windows": [
         {"window_id": "w1", "focused_block_id": "b1",
          "layers": [{"blocks": [{"block_id": "b1", "creator_name": TERMINAL, "label": "one"}]}]},
@@ -2411,7 +2612,7 @@ def SelfCheck():
         highlighted = lines[cursorIndex].split("\x1b[7m", 1)[1].split("\x1b[0m", 1)[0]
         assert "\x1b[" not in highlighted
         assert "work" in plainLines[1] and "05bf29" not in plainLines[1]
-        assert plainLines[cursorIndex].strip("\u2502 ").startswith("A \u25cf")
+        assert plainLines[cursorIndex].strip("\u2502\u258c ").startswith("A \u25cf")
         assert "000009" in plainLines[cursorIndex]
         assert all(len(line) <= 68 for line in plainLines)
     last = Render(rows, 39, os.terminal_size((68, 12)), "")

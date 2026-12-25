@@ -328,6 +328,9 @@ class RemoteControlTest(unittest.TestCase):
             self.assertIsNone(rex.WindowCommand("focus-window", {"match": "m"}))
             self.assertEqual([list(call.args) for call in remote.call_args_list], [["focus-window", "--match", "m"]])
 
+    COLORS = {name: SimpleNamespace(as_sharp=color) for name, color in (
+        ("background", "#000000"), ("color5", "#feacd0"), ("color6", "#00d3d0"))}
+
     def test_overlay_only_talks_to_the_socket_under_an_open_policy(self):
         constants = ModuleType("kitty.constants")
         constants.str_version = "0.51.1"
@@ -335,7 +338,7 @@ class RemoteControlTest(unittest.TestCase):
         cases = (("yes", {}, True), ("y", {}, True), ("true", {}, True), ("socket", {}, True), ("socket-only", {}, True),
                  ("password", {}, False), ("no", {}, False), ("n", {}, False), ("yes", {"secret": ("launch",)}, False))
         for policy, passwords, direct in cases:
-            options = SimpleNamespace(allow_remote_control=policy, remote_control_password=passwords)
+            options = SimpleNamespace(allow_remote_control=policy, remote_control_password=passwords, **self.COLORS)
             fast = ModuleType("kitty.fast_data_types")
             fast.get_options = lambda options=options: options
             package = ModuleType("kitty")
@@ -344,9 +347,14 @@ class RemoteControlTest(unittest.TestCase):
             with self.subTest(policy=policy, passwords=bool(passwords)), patch.dict(sys.modules, modules):
                 # The marker is always set, so one inherited from kitty's own environment cannot survive.
                 expected = ["--env", "REX_OVERLAY_KITTEN=/bundle/kitten",
-                            "--env", "REX_OVERLAY_KITTY=" + ("0.51.1" if direct else "")]
+                            "--env", "REX_OVERLAY_KITTY=" + ("0.51.1" if direct else ""),
+                            "--env", "REX_OVERLAY_COLORS=#000000 #feacd0 #00d3d0"]
                 with patch.dict(os.environ, {"REX_OVERLAY_KITTY": "0.51.1"}):
                     self.assertEqual(rex.OverlayEnvironment(), expected)
+                # A kitty without one of the colours keeps the socket route, and an inherited value is cleared.
+                del options.color6
+                with patch.dict(os.environ, {"REX_OVERLAY_COLORS": "#111111 #222222 #333333"}):
+                    self.assertEqual(rex.OverlayEnvironment(), [*expected[:-1], "REX_OVERLAY_COLORS="])
 
 
 class OverlayLaunchTest(unittest.TestCase):

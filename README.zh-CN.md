@@ -6,7 +6,7 @@ kitty-rex-client 让 kitty 作为客户端使用本机的 Rex server，可以和
 
 在 kitty 里按快捷键，当前 tab 弹出 picker，列出各个会话的 terminal block。选中一个 block 后，kitty 新开一个窗口接入它。
 
-![打开 picker，右侧预览光标所在的会话，接入正在工作的 Claude Code 会话，再打开 picker 切换到 Codex 会话](assets/picker_demo.gif)
+![打开 picker，右侧预览光标所在的会话，接入正在工作的 Claude Code 会话，再打开 picker 切换到 Codex 会话，最后勾选两行](assets/picker_demo.gif)
 
 ## 安装
 
@@ -49,7 +49,7 @@ kitty-rex-client 让 kitty 作为客户端使用本机的 Rex server，可以和
 | 恢复状态 | 空间足够时显示。 `ready` 表示 Rex 选中了可信的恢复记录，`check` 表示选中的记录未获信任，`none` 表示没有选中记录，`?` 表示无法读取。恢复记录不保证进程状态可恢复。 |
 | 备注 | 其他客户端持有 block 时显示持有者，读取失败时显示错误 |
 
-状态符号：`▸` working，`!` blocked，`○` idle，`·` done，`x` error。
+状态符号：`▸` working，`!` blocked，`○` idle，`·` done，`x` error。picker 顶部显示各状态的数量。
 
 | 按键 | 动作 |
 |---|---|

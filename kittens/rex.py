@@ -392,7 +392,7 @@ def OverlayEnvironment():
     # The picker cannot ask kitty where kitten is once it runs on another Python. It may also talk to kitty's listen
     # socket itself, but only under settings that already let any local program do so without a password; in every
     # other case kitten @ keeps handling authentication.
-    direct = ""
+    direct = colors = ""
     try:
         from kitty.constants import str_version
         from kitty.fast_data_types import get_options
@@ -401,10 +401,13 @@ def OverlayEnvironment():
         if options.allow_remote_control in ("yes", "y", "true", "socket", "socket-only") \
                 and not options.remote_control_password:
             direct = str_version
+        # The theme the overlay is drawn in: its background and the two ends of the picker's frame gradient.
+        colors = " ".join(getattr(options, name).as_sharp for name in ("background", "color5", "color6"))
     except (ImportError, AttributeError):
         pass
     # Always set, so that a value inherited from kitty's own environment cannot switch the direct route on.
-    return ["--env", f"REX_OVERLAY_KITTEN={KittyTool('kitten')}", "--env", f"REX_OVERLAY_KITTY={direct}"]
+    return ["--env", f"REX_OVERLAY_KITTEN={KittyTool('kitten')}", "--env", f"REX_OVERLAY_KITTY={direct}",
+            "--env", f"REX_OVERLAY_COLORS={colors}"]
 
 
 def handle_result(args, answer, target_window_id, boss):
