@@ -310,6 +310,16 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             child.kill()
             await child.wait()
 
+    async def test_negotiates_revisions_24_through_31(self):
+        for revision in (31, 27, 24):
+            with self.subTest(revision=revision):
+                ws = AsyncMock()
+                ws.recv.return_value = json.dumps({"type": "welcome", "protocol": "rex.control.v1",
+                                                   "api_revision": revision})
+                await rex_relay.Control(ws, rex_relay.API_REVISION, False).Hello(None)
+                hello = json.loads(ws.send.call_args.args[0])
+                self.assertEqual((hello["api_min_revision"], hello["api_revision"]), (24, 31))
+
     async def test_wrong_revision_exits_before_any_rpc(self):
         requests = []
 
@@ -332,7 +342,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(child.returncode, 1)
                 self.assertEqual(output, b"")
                 self.assertEqual(requests, ["hello"])
-                self.assertIn(b"API revision 24", errors)
+                self.assertIn(b"API revision 24-31", errors)
 
     def test_old_python_fails_before_parsing_or_opening_transport(self):
         error = io.StringIO()
@@ -369,7 +379,9 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_first_paint_is_written_before_live_vt_and_owner_release_resizes(self):
         _, methods, output, errors = await self.ReconnectProbe("paint_owner")
-        self.assertTrue(output.startswith(b"paintlive"), output)
+        self.assertTrue(output.startswith(b"\x1b[>0upaintlive"), output)
+        self.assertEqual(output.count(b"\x1b[>0u"), 1)
+        self.assertEqual(output.count(b"\x1b[<u"), 1)
         self.assertNotIn(b"GHOSTSNP", output)
         self.assertEqual(methods.count(rex_relay.FORMAT), 1)
         self.assertEqual(methods.count(rex_relay.RESIZE), 2)
@@ -448,7 +460,7 @@ class RelayTest(unittest.IsolatedAsyncioTestCase):
             welcomes += 1
             if welcomes == 2:
                 self.assertEqual(request.get("reconnect_token"), "reconnect-control")
-            await ws.send(json.dumps({"type": "welcome", "protocol": "rex.control.v1", "api_revision": 24,
+            await ws.send(json.dumps({"type": "welcome", "protocol": "rex.control.v1", "api_revision": 31,
                                       "client": {"id": "client:stable", "reconnect_token": "reconnect-control",
                                                  "resumed": welcomes > 1}}))
             async for message in ws:

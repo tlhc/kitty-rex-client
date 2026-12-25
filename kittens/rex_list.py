@@ -21,6 +21,8 @@ import time
 import tty
 import unicodedata
 
+from rex_protocol import API_MIN_REVISION, API_REVISION, CONTROL_PROTOCOL
+
 TERMINAL = "com.superlogical.terminal"
 DEFAULT_REX = (Path.home() / "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current"
                / "Rex Server.app/Contents/MacOS/rex")
@@ -58,8 +60,6 @@ RPC_TIMEOUT = 10
 # relay uses. Each loader gets a slice of RPC_TIMEOUT; when one fails the next takes over: the `rex do` script, then
 # the parallel CLI loader.
 CONTROL_SOCKET = Path.home() / "Library/Application Support/rex/server.sock"
-CONTROL_PROTOCOL = "rex.control.v1"
-CONTROL_REVISION = 24
 CONTROL_BUDGET = 1
 # Requests in flight at once. Sixteen of them fit the 8 KiB Unix socket buffers, so writes never wait on reads.
 CONTROL_BATCH = 16
@@ -92,7 +92,14 @@ for _, session in ipairs(listed.ok.sessions or {}) do
       local target = {session_id = id, block_id = blockId, args = {}}
       local size = Call(terminal .. ".size", target)
       owned = owned or (size.ok ~= nil and size.ok.owner ~= nil)
-      entry.blocks[blockId] = {size = size, status = Call(terminal .. ".program_status", target),
+      local resume = Call(terminal .. ".program_resume_records", target)
+      -- Never serialize restart commands or their environment into the snapshot.
+      if resume.ok then
+        for i, record in ipairs(resume.ok.records or {}) do
+          resume.ok.records[i] = {chosen = record.chosen or false, trusted = record.trusted or false}
+        end
+      end
+      entry.blocks[blockId] = {size = size, resume = resume, status = Call(terminal .. ".program_status", target),
                                process = Call(terminal .. ".process", target)}
     end
   end
@@ -188,13 +195,14 @@ class Control:
                 raise ControlUnavailable(f"Rex refused the control connection ({lines[0]})")
             self.buffer = bytearray(rest)
             self.Frame(1, json.dumps({
-                "type": "hello", "api_revision": CONTROL_REVISION, "api_min_revision": CONTROL_REVISION,
+                "type": "hello", "api_revision": API_REVISION, "api_min_revision": API_MIN_REVISION,
                 "client": {"kind": "cli", "name": "kitty-rex-picker"}}).encode())
             welcome = self.Receive()
             revision = welcome.get("api_revision")
             if (welcome.get("type"), welcome.get("protocol")) != ("welcome", CONTROL_PROTOCOL) \
-                    or type(revision) is not int or revision != CONTROL_REVISION:
-                raise ControlUnavailable(f"Rex API revision {CONTROL_REVISION} required")
+                    or type(revision) is not int or not API_MIN_REVISION <= revision <= API_REVISION:
+                raise ControlUnavailable(f"Rex API revision {API_MIN_REVISION}-{API_REVISION} required")
+            self.revision = revision
         except BaseException:
             self.sock.close()
             raise
@@ -460,10 +468,11 @@ def ControlSnapshot(deadline):
                 targets.append((entry["blocks"], block["block_id"],
                                 {"session_id": session["session_id"], "block_id": block["block_id"], "args": {}}))
         replies = iter(control.Call([(f"{TERMINAL}.{method}", target) for _, _, target in targets
-                                     for method in ("size", "program_status", "process")]))
+                                     for method in ("size", "program_status", "process", "program_resume_records")]))
         owned = False
         for blocks, blockId, _ in targets:
-            blocks[blockId] = {"size": next(replies), "status": next(replies), "process": next(replies)}
+            blocks[blockId] = {"size": next(replies), "status": next(replies),
+                               "process": next(replies), "resume": next(replies)}
             owned = owned or bool((blocks[blockId]["size"].get("ok") or {}).get("owner"))
         data = {"sessions": entries}
         if owned:
@@ -484,9 +493,21 @@ def ScriptSnapshot(rex, deadline):
                                  script=SNAPSHOT_SCRIPT, env=env))
 
 
+def ResumeState(payload):
+    records = payload.get("records") if isinstance(payload, dict) else None
+    if not isinstance(records, list):
+        return "?"
+    for record in records:
+        if not isinstance(record, dict):
+            return "?"
+        if record.get("chosen") is True:
+            return "ready" if record.get("trusted") is True else "check"
+    return "none"
+
+
 def FromEnvelopes(data):
     # data is what SNAPSHOT_SCRIPT returns; ControlSnapshot builds the same shape from its own replies.
-    sessions, inspected, measured, agents = [], [], {}, {}
+    sessions, inspected, measured, agents, resumes = [], [], {}, {}, {}
     try:
         # Lua prints an empty array as {}; anything else that is not a list is a broken result.
         entries = [] if data["sessions"] == {} else data["sessions"]
@@ -503,6 +524,10 @@ def FromEnvelopes(data):
                 calls = entry["blocks"][block["block_id"]]
                 target = session["session_id"], block["block_id"]
                 measured[target] = Reply(calls["size"])
+                resume = calls.get("resume", {}).get("ok")
+                if isinstance(resume, dict) and resume.get("records") == {}:
+                    resume = {"records": []}
+                resumes[target] = ResumeState(resume)
                 status = Reply(calls["status"])[0]
                 if isinstance(status, dict) and status.get("records") == {}:
                     # Lua prints an empty array as {}.
@@ -512,7 +537,7 @@ def FromEnvelopes(data):
             sessions.append(session)
             inspected.append((PickBlock(view or {}), viewError, inventoryError, blocks))
         clients = ClientMap(Reply(data["clients"])[0] or {}) if "clients" in data else {}
-        return Assemble(sessions, inspected, measured, agents, clients)
+        return Assemble(sessions, inspected, measured, agents, clients, resumes)
     except (KeyError, TypeError, AttributeError) as error:
         raise RexError(f"unexpected Rex snapshot result ({error!r})") from None
 
@@ -573,10 +598,11 @@ def SpawnSnapshot(rex, deadline):
             if needsProcess:
                 fallback.append(target)
         agents.update(zip(fallback, pool.map(Foreground, fallback)))
-    return Assemble(sessions, inspected, measured, agents, clients)
+        resumes = dict(zip(targets, pool.map(lambda t: ResumeState(Enrich("program_resume_records", t)), targets)))
+    return Assemble(sessions, inspected, measured, agents, clients, resumes)
 
 
-def Assemble(sessions, inspected, measured, agents, clients):
+def Assemble(sessions, inspected, measured, agents, clients, resumes):
     result = []
     for session, (default, viewError, inventoryError, blocks) in zip(sessions, inspected):
         sessionId = session["session_id"]
@@ -586,7 +612,8 @@ def Assemble(sessions, inspected, measured, agents, clients):
             size, error = measured[sessionId, default["block_id"]]
             legacy = Row(session, default if error is None else None, size, clients, error)
         legacy["blocks"] = [{**BlockDetails(block, clients, *measured[sessionId, block["block_id"]]),
-                             "agent": agents[sessionId, block["block_id"]]} for block in blocks]
+                             "agent": agents[sessionId, block["block_id"]],
+                             "resume": resumes[sessionId, block["block_id"]]} for block in blocks]
         result.append(legacy)
     return {"sessions": result}
 
@@ -622,7 +649,46 @@ def Refresh(rex, row, deadline=None):
                 clients = Clients(rex, deadline=deadline)
             except RexError:
                 pass
-    return {**Row(row, row["block"], size, clients), "agent": row.get("agent")}
+    return {**Row(row, row["block"], size, clients), "agent": row.get("agent"), "resume": row.get("resume")}
+
+
+def ControlCreate(row, place, cwd):
+    layout = {"block": {"flavor": TERMINAL + ".shell", "options": {"cwd": cwd}}}
+    if place == "session":
+        method, payload = "session.create", {"initial_windows": [{"layout": layout}]}
+    else:
+        method = "session.new_window" if place == "window" else "session.new_split"
+        payload = {"session_id": row["session_id"], "layout": layout, "focus": False}
+        if place != "window":
+            payload.update(anchor_id=row["block"]["block_id"], side="after",
+                           direction="horizontal" if place == "right" else "vertical")
+    payload["idempotency_key"] = os.urandom(16).hex()
+    instance = None
+    deadline = time.monotonic() + RPC_TIMEOUT
+    for attempt in range(2):
+        try:
+            with ControlSession(deadline if attempt else deadline - RPC_TIMEOUT / 2) as control:
+                if control.revision < 26:
+                    raise ControlUnavailable("Rex API revision 26 required for safe retries")
+                status, = control.Call([("server.status", {})])
+                current = status.get("ok", {}).get("instance_id")
+                if not isinstance(current, str) or not current or (instance and current != instance):
+                    raise ControlUnavailable("cannot verify the original Rex server")
+                if place != "session":
+                    attached, = control.Call([("session.attach", {"session_id": row["session_id"]})])
+                    if "err" in attached:
+                        raise RexError(attached["err"])
+                instance = current
+                reply, = control.Call([(method, payload)])
+                if "err" in reply:
+                    raise RexError(reply["err"])
+                return reply["ok"]
+        except ControlUnavailable:
+            # Only fall back before sending. The CLI cannot replay our idempotency key.
+            if instance is None:
+                return None
+            if attempt:
+                raise RexError("creation unconfirmed, reopen the picker before retrying") from None
 
 
 def NewTerminal(rex, row, place):
@@ -637,15 +703,18 @@ def NewTerminal(rex, row, place):
     except OSError as error:
         raise RexError(f"no working directory: {error}") from None
     try:
+        made = ControlCreate(row, place, cwd)
+        if made is None:
+            if place == "session":
+                made = RunJson(rex, "new", "--json", "-c", cwd)
+            elif place == "window":
+                made = RunJson(rex, "window", "new", "-s", row["session_id"], "--focus=false", "--json", "-c", cwd)
+            else:
+                made = RunJson(rex, "split", "-s", row["session_id"], "-b", anchor, "--split", place, "--focus=false",
+                               "--json", "-c", cwd)
         if place == "session":
-            made = RunJson(rex, "new", "--json", "-c", cwd)
             row = {"session_id": made["session_id"]}
             made = made["initial_windows"][0]
-        elif place == "window":
-            made = RunJson(rex, "window", "new", "-s", row["session_id"], "--focus=false", "--json", "-c", cwd)
-        else:
-            made = RunJson(rex, "split", "-s", row["session_id"], "-b", anchor, "--split", place, "--focus=false",
-                           "--json", "-c", cwd)
         blockId = made["block_ids"][0]
     except (TypeError, KeyError, IndexError):
         blockId = None
@@ -865,13 +934,17 @@ def ColumnWidths(rows, width):
     appWidth = min(11, max((CellWidth(agent.get("app") or "") for agent in agents), default=0))
     stateWidth = int(any(agent.get("state") for agent in agents))
     widths = [sessionWidth, blockWidth, stateWidth, appWidth]
+    resumeWidth = len("resume:ready") if any(row.get("resume") for row in rows) else 0
+    noteWidth = max((CellWidth(Note(row)) for row in rows), default=0)
+    if sum(widths) + sum(bool(w) for w in widths) + 4 + resumeWidth + 1 + noteWidth > width:
+        resumeWidth = 0
     # Under width pressure, shorten labels before sacrificing the id or app name.
     for index, floor in ((1, idWidth), (0, min(1, sessionWidth)), (2, 0), (3, 0)):
         excess = sum(widths) + max(0, sum(cells > 0 for cells in widths) - 1) + 4 - width
         if excess <= 0:
             break
         widths[index] = max(floor, widths[index] - excess)
-    return widths
+    return [*widths, resumeWidth]
 
 
 def SessionHeads(rows, width):
@@ -887,7 +960,7 @@ def SessionHeads(rows, width):
 
 
 def RowLine(row, key, session, group, widths, width, reverse, checked=False):
-    sessionWidth, blockWidth, stateWidth, appWidth = widths
+    sessionWidth, blockWidth, stateWidth, appWidth, resumeWidth = widths
     agent = row.get("agent") or {}
     state = agent.get("state")
     glyph, stateStyle = STATE_MARKS.get(state, STATE_MARKS["idle"]) if state else ("", "")
@@ -905,6 +978,7 @@ def RowLine(row, key, session, group, widths, width, reverse, checked=False):
         (BlockWhere(row, blockWidth), blockWidth, ""),
         (glyph, stateWidth, stateStyle),
         (agent.get("app") or "", appWidth, stateStyle),
+        ("resume:" + row["resume"] if row.get("resume") else "", resumeWidth, DIM),
         (note, width, noteStyle),
     ):
         if cells:
@@ -930,13 +1004,17 @@ def Note(row):
 
 def ListWidth(rows):
     note = max((CellWidth(Note(row)) for row in rows), default=0)
-    return 6 + sum(cells + 1 for cells in ColumnWidths(rows, sys.maxsize) if cells) + (note + 1 if note else 0)
+    # RowLine already adds a separator after the last fixed column.
+    return 6 + sum(cells + 1 for cells in ColumnWidths(rows, sys.maxsize) if cells) + note
 
 
 def PreviewLayout(rows, terminalSize):
     # The list box's width when a preview box of at least 24 columns fits beside it, else None.
     width, height = terminalSize
-    listWidth = max(CellWidth(FOOTER) + 6, min(ListWidth(rows), width // 2))
+    needed = ListWidth(rows)
+    if needed + 25 > width or not any(row.get("resume") for row in rows):
+        needed = min(needed, width // 2)
+    listWidth = max(CellWidth(FOOTER) + 6, needed)
     return listWidth if height >= 3 and width - listWidth - 1 >= 24 else None
 
 
@@ -980,13 +1058,21 @@ def PreviewBox(preview, left, right, height):
             + [start + DimGlyph(BOTTOM_CORNERS[0] + RULE * inner + BOTTOM_CORNERS[1])])
 
 
-def Render(rows, cursor, terminalSize, status, preview=None, checked=frozenset()):
+def PickerLayout(rows, terminalSize, preview):
+    total, height = terminalSize
+    split = PreviewLayout(rows, terminalSize) if preview else None
+    width = split or total
+    boxed = height >= 3 and width >= 24
+    widths = ColumnWidths(rows, width - 2 * boxed)
+    return split, boxed, widths, SessionHeads(rows, widths[0])
+
+
+def Render(rows, cursor, terminalSize, status, preview=None, checked=frozenset(), layout=None):
     total, height = terminalSize
     if height < 1 or total < 1:
         return ""
-    layout = PreviewLayout(rows, terminalSize) if preview else None
-    width = layout or total
-    boxed = height >= 3 and width >= 24
+    split, boxed, widths, heads = layout or PickerLayout(rows, terminalSize, preview)
+    width = split or total
     showStatus = bool(status) and height >= 4
     showHeader = height >= 2
     showFooter = height >= 3
@@ -1001,8 +1087,6 @@ def Render(rows, cursor, terminalSize, status, preview=None, checked=frozenset()
     edge = DimGlyph(VERTICAL) if boxed else ""
     if not rows:
         lines.append(edge + Paint(EMPTY, innerWidth, DIM) + edge)
-    widths = ColumnWidths(rows, innerWidth)
-    heads = SessionHeads(rows, widths[0])
     for index in range(first, min(first + capacity, len(rows))):
         row = rows[index]
         group = index == first or row["session_id"] != rows[index - 1]["session_id"]
@@ -1015,7 +1099,7 @@ def Render(rows, cursor, terminalSize, status, preview=None, checked=frozenset()
     if showFooter:
         lines.append(FrameLine([(FOOTER, len(FOOTER), DIM)], width, BOTTOM_CORNERS) if boxed
                      else Paint(FOOTER, width, DIM))
-    if not layout:
+    if not split:
         return "\r\n".join(lines)
     lines += [""] * (height - len(lines))
     return "\r\n".join(line + side for line, side in zip(lines, PreviewBox(preview, width + 2, total, height)))
@@ -1124,17 +1208,21 @@ def Pick(fd=None, out=None):
         rows = Rows(Snapshot(rex))
         unread = bytearray()
         actions = KeyActions(fd, unread)
+        layoutRows = layoutSize = layoutPreview = None
         cursor, status, show, previews, checked, choosing = 0, "", None, {}, set(), False
         while True:
             size = os.get_terminal_size(fd)
             row = rows[cursor] if rows else {}
-            # A re-snapshot can drop checked blocks.
-            checked &= {PreviewKey(item) for item in rows if item.get("block")}
             wanted = bool(rows) and (size.columns >= PREVIEW_COLUMNS if show is None else show)
-            visible = wanted and PreviewLayout(rows, size) is not None
+            if rows is not layoutRows:
+                checked &= {PreviewKey(item) for item in rows if item.get("block")}
+            if rows is not layoutRows or size != layoutSize or wanted != layoutPreview:
+                layout = PickerLayout(rows, size, wanted)
+                layoutRows, layoutSize, layoutPreview = rows, size, wanted
+            visible = layout[0] is not None
             preview = PreviewFor(row, previews.get(PreviewKey(row))) if visible else None
             selection = f"{len(checked)} selected  enter tabs  shift+enter here" if checked else ""
-            Draw(out, Render(rows, cursor, size, status or selection, preview, checked))
+            Draw(out, Render(rows, cursor, size, status or selection, preview, checked, layout))
             # One fetch per block and picker run, started only while no key is waiting. A key that arrives during
             # a fetch waits for it: 2 ms typically, 24 ms at 100k lines, PREVIEW_BUDGET at most.
             if visible and row.get("block") and PreviewKey(row) not in previews \
@@ -1283,6 +1371,8 @@ def CheckAgentSnapshot():
         elif stage == "client.list":
             clock = 110 if expire else 104
             payload = {"clients": [{"client_id": "client:fixture", "info": {"name": "Rex"}}]}
+        elif stage == "program_resume_records":
+            payload = {"records": []}
         elif stage == "program_status":
             if target == "status-fail":
                 raise subprocess.TimeoutExpired(argv, timeout)
@@ -1312,7 +1402,7 @@ def CheckAgentSnapshot():
                    and block["block"]["label"] == "shell" for block in session["blocks"]), "failure isolation"
         assert Counter((stage, target) for stage, target, _ in calls) == Counter(
             [(stage, None) for stage in ("ls", "session.view", "session.list_blocks", "client.list")]
-            + [(stage, target) for stage in ("size", "program_status") for target in cases]
+            + [(stage, target) for stage in ("size", "program_status", "program_resume_records") for target in cases]
             + [("process", target) for target in ("empty", "process-fail", "unnamed")]), "RPC count"
         stages = [stage for stage, _, _ in calls]
         assert stages.index("client.list") < stages.index("program_status")
@@ -1320,7 +1410,7 @@ def CheckAgentSnapshot():
         assert scripts == [SCRIPT_BUDGET], "script budget comes out of the snapshot deadline"
         assert all(call.kwargs["deadline"] == 110 for call in rpc.call_args_list if call.args[1] != "do"), \
             "fallback keeps the single absolute deadline"
-        assert all(timeout == (6 if stage in ("program_status", "process") else 10)
+        assert all(timeout == (6 if stage in ("program_status", "process", "program_resume_records") else 10)
                    for stage, _, timeout in calls), "remaining subprocess budget"
 
         calls.clear()
@@ -1334,7 +1424,7 @@ def CheckAgentSnapshot():
         session, = Snapshot("fixture-rex")["sessions"]
         assert all(block.get("agent") is None and block.get("size") and "error" not in block
                    for block in session["blocks"]), "expired enrichment keeps base data"
-        assert not any(stage in ("program_status", "process") for stage, _, _ in calls), "expired requests never spawn"
+        assert not any(stage in ("program_status", "process", "program_resume_records") for stage, _, _ in calls), "expired requests never spawn"
 
         def Tagged(payload=None, error=None):
             return {"err": error} if error else {"ok": payload}
@@ -1394,7 +1484,7 @@ def CheckControl():
     # The last block is detached: only session.list_blocks knows it.
     view = {"active_window_id": "w", "windows": [{"window_id": "w", "focused_block_id": "root",
                                                   "layers": [{"blocks": inventory[:-1]}]}]}
-    welcome = {"type": "welcome", "protocol": CONTROL_PROTOCOL, "api_revision": CONTROL_REVISION}
+    welcome = {"type": "welcome", "protocol": CONTROL_PROTOCOL, "api_revision": API_REVISION}
     switching = ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n"
                  "Sec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: " + CONTROL_PROTOCOL + "\r\n\r\n")
 
@@ -1415,6 +1505,8 @@ def CheckControl():
             return {"clients": [{"client_id": "client:fixture", "info": {"name": "Rex"}}]}
         if method.endswith(".size"):
             return state.get("size", {"columns": 46, "rows": 33, "owner": state.get("owner", "client:fixture")})
+        if method.endswith(".program_resume_records"):
+            return {"records": [{"chosen": True, "trusted": True}]}
         if method.endswith(".program_status"):
             if target in ("status-fail", "invalid-encoding"):
                 return {"code": "unavailable", "message": "status failed", "status": 503}
@@ -1530,6 +1622,7 @@ def CheckControl():
 
     accepted = (
         ("plain", {}),
+        ("legacy server", {"greeting": {**welcome, "api_revision": 24}}),
         ("fragments, ping, event, 7-byte reads", {"respond": Fragmented, "drip": 7}),
         ("ping inside a message of exactly the limit", {"respond": Broken(Largest)}),
         ("connection tokens on two lines", {"handshake": switching.replace(
@@ -1538,7 +1631,7 @@ def CheckControl():
     for name, options in accepted:
         with Session(**options) as (state, deadline):
             session, = ControlSnapshot(deadline)["sessions"]
-        assert state["hello"]["api_revision"] == state["hello"]["api_min_revision"] == CONTROL_REVISION, name
+        assert (state["hello"]["api_min_revision"], state["hello"]["api_revision"]) == (24, 31), name
         assert state["closed"] == struct.pack(">H", 1000), (name, "client closes the connection")
         assert state["methods"].index("session.attach") < state["methods"].index("session.list_blocks"), name
         assert state["methods"].count("client.list") == 1 and bool(state.get("pongs")) == ("respond" in options), name
@@ -1546,7 +1639,7 @@ def CheckControl():
         for case, block, agent in zip(cases, session["blocks"], expected):
             assert block["block"]["block_id"] == case and block.get("agent") == agent, (name, case)
         assert all("error" not in block and block["size"]["columns"] == 46 and block["owner"]["name"] == "Rex"
-                   for block in session["blocks"]) and len(session["blocks"]) == len(cases), (name, "isolation")
+                   and block["resume"] == "ready" for block in session["blocks"]) and len(session["blocks"]) == len(cases), (name, "isolation")
 
     def Vanished(method, payload, state):
         if method == "session.attach":
@@ -1576,8 +1669,9 @@ def CheckControl():
             "Sec-WebSocket-Accept: {accept}", "Sec-WebSocket-Accept: AAAA\r\nSec-WebSocket-Accept: {accept}")},
         "repeated protocol": {"handshake": switching.replace(
             "Sec-WebSocket-Protocol: ", "Sec-WebSocket-Protocol: other\r\nSec-WebSocket-Protocol: ")},
-        "revision": {"greeting": {**welcome, "api_revision": CONTROL_REVISION + 1}},
-        "revision as a float": {"greeting": {**welcome, "api_revision": float(CONTROL_REVISION)}},
+        "revision": {"greeting": {**welcome, "api_revision": API_REVISION + 1}},
+        "below minimum": {"greeting": {**welcome, "api_revision": 23}},
+        "revision as a float": {"greeting": {**welcome, "api_revision": float(API_REVISION)}},
         "utf-16 welcome": {"respond": lambda body, isHello: Frame(1, body.decode().encode("utf-16") if isHello else body)},
         "masked frame": {"respond": Broken(lambda body: bytes([0x81, 0x80 | len(body)]) + body)},
         "reserved bit": {"respond": Broken(lambda body: bytes([0xc1, len(body)]) + body)},
@@ -1915,7 +2009,7 @@ def CheckPreview():
 
         try:
             with patch(f"{__name__}.RexBinary", return_value="rex"), patch(f"{__name__}.Snapshot"), \
-                    patch(f"{__name__}.Rows", side_effect=Listing), patch.dict(os.environ), \
+                    patch(f"{__name__}.Rows", side_effect=Listing), patch.dict(os.environ, {"REX_BIN": "fixture"}), \
                     patch(f"{__name__}.PreviewBody", side_effect=Body), \
                     patch(f"{__name__}.ReadKey", side_effect=Reading), \
                     patch(f"{__name__}.Refresh", side_effect=refresh), patch.object(time, "sleep"):
@@ -1926,6 +2020,9 @@ def CheckPreview():
                 thread.start()
                 for key in keys:
                     assert reading.acquire(timeout=5), "the picker reads keys"
+                    if isinstance(key, tuple):
+                        columns, key = key
+                        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, columns, 0, 0))
                     os.write(master, key)
                 thread.join(5)
                 assert not thread.is_alive() and len(result) == 1, "the picker returned"
@@ -1934,10 +2031,15 @@ def CheckPreview():
             os.close(slave)
         return fetched, result[0], painted.getvalue()
 
-    fetched, result, painted = Drive(100, [b"j", b"k", b"q"])
+    with patch(f"{__name__}.SessionHeads", wraps=SessionHeads) as heads:
+        fetched, result, painted = Drive(100, [b"j", b"k", b"q"])
+        assert heads.call_count == 1, ("navigation reuses layout", heads.call_count)
     assert fetched == ["b0", "b1"] and result is None, ("on at 100 columns, once per block", fetched)
     frames = painted.split("\x1b[2J")
     assert "shows b1" in frames[-2] and "shows b0" in frames[-1], "the preview follows the cursor, from the cache"
+    fetched, _, painted = Drive(99, [b"\x1f", (60, b"j"), (99, b"j"), b"q"])
+    assert fetched == ["b0", "b2"] and "shows b2" in painted.split("\x1b[2J")[-1], \
+        "resizing invalidates the layout in both directions"
     assert Drive(99, [b"j", b"q"])[0] == [], "off below 100 columns"
     assert Drive(99, [b"\x1b[47;5u", b"q"])[0] == ["b0"], "ctrl+/ shows it"
     assert Drive(100, [b"\x1f", b"j", b"q"])[0] == ["b0"], "ctrl+/ hides it"

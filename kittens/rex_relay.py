@@ -16,7 +16,7 @@ import time
 import tty
 
 from rex_protocol import (
-    API_REVISION, CONTROL_PROTOCOL, DATA_PROTOCOL, DataHello, DataResume,
+    API_MIN_REVISION, API_REVISION, CONTROL_PROTOCOL, DATA_PROTOCOL, DataHello, DataResume,
     DataWelcome, DisplayReplies, ProtocolError, TerminalDemux,
 )
 
@@ -95,8 +95,9 @@ class Control:
         self.requestId = 0
 
     async def Hello(self, token):
+        minimum = API_MIN_REVISION if self.revision == API_REVISION else self.revision
         hello = {
-            "type": "hello", "api_revision": self.revision, "api_min_revision": self.revision,
+            "type": "hello", "api_revision": self.revision, "api_min_revision": minimum,
             "client": {"kind": "cli", "name": "kitty-rex-relay"},
         }
         if token:
@@ -111,9 +112,10 @@ class Control:
         revision = welcome.get("api_revision")
         if (
             welcome.get("type") != "welcome" or welcome.get("protocol") != CONTROL_PROTOCOL
-            or type(revision) is not int or revision != API_REVISION
+            or type(revision) is not int or not API_MIN_REVISION <= revision <= API_REVISION
+            or not minimum <= revision <= self.revision
         ):
-            raise ProtocolError(f"Rex API revision {API_REVISION} required (received {revision!r})")
+            raise ProtocolError(f"Rex API revision {API_MIN_REVISION}-{API_REVISION} required (received {revision!r})")
         identity = welcome.get("client") or {}
         if self.debug:
             print(f"rex attach: welcome.api_revision={revision} resumed={str(identity.get('resumed', False)).lower()}",
@@ -495,6 +497,8 @@ async def ReceiveTerminal(control, target, socketPath, display, live, changed, r
                 if demux.live and not live.is_set():
                     if paint:
                         # shortcut: the format response has no data-stream offset, so live writes during the handoff can be missed.
+                        # Rex omits default keyboard flags. Isolate the host mode before replaying the remote one.
+                        display.Write(b"\x1b[>0u")
                         display.Write(firstPaint)
                         paint = False
                     live.set()

@@ -46,6 +46,7 @@ Press `cmd+shift+r` to open the picker and press it again to close it. The picke
 |---|---|
 | `●` | The block has focus in its Rex window |
 | State and program | Agent state and program name as reported to Rex; without a report, the foreground process name and no state mark |
+| Resume | When space permits, `ready` means Rex chose a trusted restart record, `check` means the chosen record lacks trust, `none` means no record was chosen, and `?` means unavailable. This does not guarantee process recovery. |
 | Note | The owner when another client holds the block, or the error when the block cannot be read |
 
 State marks: `▸` working, `!` blocked, `○` idle, `·` done, `x` error.
@@ -60,6 +61,8 @@ State marks: `▸` working, `!` blocked, `○` idle, `·` done, `x` error.
 | `n` | Create a terminal in the current kitty window's directory and attach it. The next key picks where: `r` a pane right of the cursor row's block, `b` a pane below it, `w` a new Rex window in its session, `s` a new session; other keys cancel. With no sessions, `n` creates a session |
 | `ctrl+/` | Show or hide the preview |
 | `q`, `esc`, `ctrl+c` | Close the picker |
+
+On local Rex API revisions 26–31, the picker retries a lost creation response once using the same key and server instance. Older revisions and CLI overrides use a single CLI attempt. If creation is unconfirmed, reopen the picker to check before trying again.
 
 When the picker is at least 100 columns wide, a box on the right shows the last screen of the block under the cursor. The box keeps colors and drops every other control sequence. Each block is read once per picker run, when the cursor first reaches its row. There is no preview when `REX_SERVER` or `REX_BIN` is set, or when the window is too narrow for both boxes.
 

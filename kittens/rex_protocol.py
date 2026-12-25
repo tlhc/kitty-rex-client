@@ -4,7 +4,8 @@ import re
 import struct
 
 
-API_REVISION = 24
+API_MIN_REVISION = 24
+API_REVISION = 31
 CONTROL_PROTOCOL = "rex.control.v1"
 DATA_PROTOCOL = "rex.data.terminal.v1"
 SNAPSHOT_HEADER = b"GHOSTSNP\x01\x00"
