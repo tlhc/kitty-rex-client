@@ -62,14 +62,10 @@ State marks: `▸` working, `!` blocked, `○` idle, `·` done, `x` error. The t
 | `ctrl+/` | Show or hide the preview |
 | `q`, `esc`, `ctrl+c` | Close the picker |
 
-On local Rex API revisions 26–31, the picker retries a lost creation response once using the same key and server instance. Older revisions and CLI overrides use a single CLI attempt. If creation is unconfirmed, reopen the picker to check before trying again.
+When the picker is at least 100 columns wide, a box on the right shows the last screen of the block under the cursor. Each block is read once per picker run, when the cursor first reaches its row. There is no preview when `REX_SERVER` or `REX_BIN` is set.
 
-When the picker is at least 100 columns wide, a box on the right shows the last screen of the block under the cursor. The box keeps colors and drops every other control sequence. Each block is read once per picker run, when the cursor first reaches its row. There is no preview when `REX_SERVER` or `REX_BIN` is set, or when the window is too narrow for both boxes.
-
-When `enter` opens checked rows, each new tab is titled `rex <session>`, with that session's blocks split inside it. A block that already has a kitty window is not attached again; when every checked block is open, kitty focuses the first. If a block cannot be opened, the rest still open and the picker lists the failures.
-
-Attaching opens a new kitty window in the current tab, titled `rex <session> <block ID>`, and closes the picker. When the block already has a kitty window, kitty focuses that window. If attaching fails, the new window shows the error and closes after you press a key.
+Attaching opens a new kitty window in the current tab, titled `rex <session> <block ID>`, and closes the picker. When the block already has a kitty window, kitty focuses that window.
 
 When another client owns a block, the picker shows a one-second notice. A new interactive attachment takes control of that block's terminal size. Focusing an existing kitty window doesn't take control again.
 
-Another client can take over, for example when you tap the pane in Rex on iPhone. Connecting alone doesn't guarantee a handoff. While that client owns the block, resizing kitty or reconnecting the relay doesn't force a takeover. When the owner leaves, Rex selects the next claimant. If kitty regains ownership, it reapplies its current size.
+Another client can take over, for example when you tap the pane in Rex on iPhone. While that client owns the block, resizing kitty or reconnecting the relay doesn't force a takeover. If kitty regains ownership, it reapplies its current size.
